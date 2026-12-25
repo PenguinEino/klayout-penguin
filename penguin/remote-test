@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Run penguin/test for the current commit on the Linux test machine.
+# penguin/remote-test [--urgent] [output] [suite...]: arguments as in penguin/test.
+# penguin/remote-test --setup: prepare the machine for this commit's flake.lock.
+# penguin/remote-test --whole ...: one KLayout for each suite, see penguin/tests/shards.py.
+# penguin/remote-test --shuffle ...: the tests of each suite in a random order. --shuffle=<number>
+# with the number that such a run prints repeats its order, exactly only together with --whole.
+# Named suites, and --urgent, go ahead of the full runs that began less than 30 minutes before.
+# The machine is named outside the repository, see penguin/docs/linux-test.md.
+set -euo pipefail
+# Bash reads the whole braces before it starts, so a merge during the run does no harm.
+{
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+fail() { echo "remote-test: $*" >&2; exit 2; }
+
+settings=${PENGUIN_REMOTE_CONFIG:-$HOME/.config/klayout-penguin/remote}
+if [[ -f $settings ]]; then source "$settings"; fi
+[[ -n ${PENGUIN_REMOTE:-} ]] || fail "Set PENGUIN_REMOTE to an ssh host, or write it to $settings"
+ssh=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=8)
+if [[ -n ${PENGUIN_REMOTE_SSH_CONFIG:-} ]]; then ssh+=(-F "$PENGUIN_REMOTE_SSH_CONFIG"); fi
+
+queue=low action=run whole= shuffle=
+while [[ ${1:-} == --* ]]; do
+  case $1 in
+    --urgent) queue=high;;
+    --setup) action=setup;;
+    --whole) whole=1;;
+    --shuffle) shuffle=$RANDOM;;
+    --shuffle=[0-9]*) shuffle=${1#*=}; [[ $shuffle =~ ^[0-9]+$ ]] || fail "Not a number: $shuffle";;
+    *) fail "Unknown option: $1";;
+  esac
+  shift
+done
+commit=$(git rev-parse HEAD)
+[[ -z $(git status --porcelain) ]] || fail "Commit the changes first. The test runs a commit, not the files here."
+git cat-file -e "$commit:penguin/linux/job.py" 2>/dev/null || fail "$commit has no Linux support yet. Merge main first."
+
+out=${1:-$root/build-penguin/results/linux-$(date +%Y%m%d-%H%M%S)}
+if [[ $# -gt 0 ]]; then shift; fi
+for name in "$@"; do
+  [[ $name =~ ^test_[a-z0-9_]+$ && -f penguin/tests/$name.py ]] || fail "Unknown suite: $name"
+done
+if [[ $# -gt 0 ]]; then queue=high; fi
+
+send() {
+  GIT_SSH_COMMAND="${ssh[*]}" git push -q --no-verify "$PENGUIN_REMOTE:penguin-ci/repo.git" "+$commit:refs/runs/$(date +%Y%m%d)/$commit"
+}
+# Two runs of one commit that begin together: one of them finds the reference locked, and then complete.
+send 2>/dev/null || send
+job=(python3 -c "\"\$(git -C penguin-ci/repo.git show $commit:penguin/linux/job.py)\"" "$action" "$commit" "$@" --queue "$queue")
+if [[ -n ${PENGUIN_JOBS:-} ]]; then job+=(--slots "$PENGUIN_JOBS"); fi
+if [[ -n $whole ]]; then job+=(--whole); fi
+if [[ -n $shuffle ]]; then job+=(--shuffle "$shuffle"); echo "Order: $shuffle"; fi
+if [[ $action == setup ]]; then
+  "${ssh[@]}" "$PENGUIN_REMOTE" "${job[*]}" </dev/null
+  exit
+fi
+
+mkdir -p "$(dirname "$out")"
+mkdir "$out"
+out=$(cd "$out" && pwd)
+echo "Results: $out"
+echo "$commit" >"$out/revision"
+# This script holds the pipe open. When it ends, however it ends, the machine sees the end of
+# its input and stops the run.
+hold=$(mktemp -d)
+trap 'rm -rf "$hold"' EXIT
+mkfifo "$hold/open"
+exec 3<>"$hold/open"
+set +e
+"${ssh[@]}" "$PENGUIN_REMOTE" "${job[*]}" <"$hold/open" 3<&- | tar -xzf - -C "$out" 3<&-
+codes=("${PIPESTATUS[@]}")
+set -e
+
+# Never take the word of a broken connection: read the verdict of every suite again here.
+python3 - "$out" "$commit" "${codes[@]}" -- "$@" <<'PY'
+import json, pathlib, subprocess, sys
+out, commit, ssh, tar, _, *suites = sys.argv[1:]
+out = pathlib.Path(out)
+if not suites:
+    names = subprocess.check_output(["git", "ls-tree", "--name-only", commit, "penguin/tests/"], text=True).split()
+    suites = [pathlib.Path(n).stem for n in names if pathlib.Path(n).name.startswith("test_")] + ["signoff"]
+problems = [f"{name} ended with {code}" for name, code in (("ssh", ssh), ("tar", tar)) if code != "0"]
+try:
+    record = json.loads((out / "remote.json").read_text())
+    if record["commit"] != commit or record["code"] != 0:
+        problems.append(f"The machine reports {record}")
+    lines = (out / "summary.txt").read_text().splitlines()
+except (OSError, ValueError, KeyError) as error:
+    record, lines = {}, []
+    problems.append(f"No complete result: {error}")
+passed = [name for name in suites if lines.count("PASS " + name) == 1]
+failed = [name for name in suites if name not in passed]
+if failed:
+    problems.append("Not passed: " + " ".join(failed))
+if [line for line in lines if not line.startswith("PASS ")]:
+    problems.append("The summary has failures")
+verdict = "FAIL" if problems else "PASS"
+print(f"{verdict} on Linux: {len(passed)} of {len(suites)} suites, commit {commit[:9]}, "
+      f"{record.get('test_seconds', '?')} s of tests, {record.get('seconds', '?')} s in all")
+print(*problems, sep="\n", end="\n" if problems else "")
+sys.exit(bool(problems))
+PY
+exit
+}

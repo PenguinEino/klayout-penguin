@@ -32,6 +32,9 @@
 #include <QFrame>
 #include <QPixmap>
 #include <QPointer>
+#include <QTimer>
+
+#include <functional>
 
 class QGroupBox;
 class QCheckBox;
@@ -123,6 +126,24 @@ public:
 public slots:
   void trigger () { triggered (sender ()); }
 };
+
+/**
+ *  @brief Explains which entered value a PCell does not take as it is
+ *
+ *  PCells may silently replace a value in "coerce_parameters". The limits come from the PCell itself.
+ *
+ *  @param before The parameters as they are requested
+ *  @param after The same after "coerce_parameters"
+ *  @param entered Tells for each parameter whether it is a user entry. Changes of the others are legal.
+ *  @param index Receives the index of the parameter, if non-null
+ *  @return A message or an empty string if all entries are kept
+ */
+std::string refused_pcell_entry (const db::PCellDeclaration &decl, const db::pcell_parameters_type &before, const db::pcell_parameters_type &after, const std::vector<bool> &entered, size_t *index = 0);
+
+/**
+ *  @brief The message for a fraction in the field of an integer
+ */
+std::string fraction_message (const db::PCellParameterDeclaration &pd, const std::string &text);
 
 /**
  *  @brief A proxy for a PCell parameters editing page
@@ -278,6 +299,43 @@ public:
   void get_parameters (db::ParameterStates &states, bool *ok = 0);
 
   /**
+   *  @brief Applies an entry that is still waiting in its field
+   *
+   *  Returns false if an entry is refused. "reason" receives the message then.
+   *  The page may be replaced by this call.
+   */
+  bool settle (std::string &reason);
+
+  /**
+   *  @brief Judges the entries as they are in the fields now
+   *
+   *  This changes nothing but the message, the colors of the fields and "usable".
+   *  Without an EditGuard, this does nothing.
+   */
+  void judge ();
+
+  /**
+   *  @brief Gets a value indicating whether the entries can be used according to the last judgement
+   */
+  bool usable () const
+  {
+    return m_usable;
+  }
+
+  /**
+   *  @brief Gets a value indicating whether something was typed that is not taken over yet
+   */
+  bool has_typed () const
+  {
+    return m_typed;
+  }
+
+  /**
+   *  @brief An additional check for entries the PCell accepts. Throws an exception to refuse them.
+   */
+  std::function<void (const std::vector<tl::Variant> &)> check_others;
+
+  /**
    *  @brief Gets the initial parameters
    */
   std::vector<tl::Variant> initial_parameters () const
@@ -337,6 +395,11 @@ public:
    */
   tl::Event edited;
 
+  /**
+   *  @brief An event triggered when "usable" has changed
+   */
+  tl::Event judged;
+
 protected:
   virtual tl::Variant get_user_state ();
   virtual void set_user_state (const tl::Variant &user_state);
@@ -352,6 +415,11 @@ protected:
    *  lazy evaluation is selected.
    */
   void parameter_changed (const std::string &name);
+
+  /**
+   *  @brief This method needs to be called when the user types into the field of the parameter
+   */
+  void parameter_typed (const std::string &name);
 
 private:
   bool m_parameter_changed_enabled;
@@ -379,18 +447,34 @@ private:
   tl::DeferredMethod<PCellParametersPageBase> dm_delete_me;
   db::ParameterStates m_current_states, m_initial_states;
   db::ParameterStates m_states;
+  db::ParameterStates m_shown_states;  //  what the fields say without an entry of the user
+  bool m_refused;
+  bool m_usable;
+  bool m_typed;
+  std::string m_typed_name;
+  QTimer m_judge_timer;
+  int m_judge_delay;
+  std::string m_notice;
+  QPointer<QWidget> mp_refused_field;
 
-  SignalToEvent m_s2s_update_button_pressed;
+  SignalToEvent m_s2s_update_button_pressed, m_s2s_judge;
   SignalToEventAddInt m_s2s_lazy_eval_mode_slotm1, m_s2s_lazy_eval_mode_slot0, m_s2s_lazy_eval_mode_slot1;
   SignalToEventBool m_s2s_show_parameter_names_slot;
 
   void init ();
   void do_parameter_changed ();
   void do_delete_me ();
+  void show_error (const std::string &msg);
+  void set_usable (bool usable);
+  void read_entries (db::ParameterStates &states, bool *ok, bool judge_only);
+  void call_back (const std::string &name, db::ParameterStates &states);
   bool lazy_evaluation ();
   void lazy_eval_mode (int);
   bool update_current_parameters ();
   void update_widgets_from_states (const db::ParameterStates &states, bool tentatively);
+  bool keeps_entries () const;
+  void read_shown_states (const db::ParameterStates &states);
+  void check_entries (const db::ParameterStates &states, const db::pcell_parameters_type &before, const db::pcell_parameters_type &after);
   void get_parameters_internal (db::ParameterStates &states, bool &edit_error);
   void set_parameters_internal (const db::ParameterStates &states, bool tentatively);
   std::vector<tl::Variant> parameter_from_states (const db::ParameterStates &states) const;

@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Penguin
+
+"on":
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Penguin checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compile Penguin Python sources
+        run: /usr/bin/python3.12 -I -m compileall -q -f penguin
+
+      - name: Test the macOS budget gate
+        run: /usr/bin/python3.12 .github/scripts/test_macos_gate.py
+
+      - name: Check executable Bash scripts
+        run: |
+          /usr/bin/python3.12 -I - <<'PY'
+          import os, re, subprocess
+
+          for entry in subprocess.check_output(["git", "ls-files", "--stage", "-z"]).split(b"\0"):
+              if not entry.startswith(b"100755 "):
+                  continue
+              path = os.fsdecode(entry.split(b"\t", 1)[1])
+              with open(path, "rb") as script:
+                  header = script.readline(256)
+              if re.match(rb"^#!\s*(?:\S*/bash|\S*/env\s+(?:-S\s+)?bash)(?:\s|$)", header):
+                  subprocess.run(["bash", "-n", "--", path], check=True)
+          PY
+

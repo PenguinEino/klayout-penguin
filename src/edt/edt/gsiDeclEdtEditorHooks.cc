@@ -21,8 +21,13 @@
 */
 
 
+#include <cmath>
 #include "gsiDecl.h"
 #include "edtEditorHooks.h"
+#include "edtShapeService.h"
+#include "edtPathService.h"
+#include "edtMainService.h"
+#include "edtMoveTrackerService.h"
 #include "layObjectInstPath.h"
 #include "layLayoutView.h"
 
@@ -210,6 +215,44 @@ public:
     }
   }
 
+  db::DVector unconstrained_instance (const db::Instance &, const db::DPoint &, const db::DVector &, const db::CplxTrans &)
+  {
+    return db::DVector ();
+  }
+
+  db::DVector unconstrained (const std::string &, const db::DPoint &, const db::DVector &, const db::Shape &, const db::CplxTrans &)
+  {
+    return db::DVector ();
+  }
+
+  bool no_veto (const std::string &) { return false; }
+  bool allow_point (const std::string &, const db::Shape &, const db::CplxTrans &) { return false; }
+  db::Polygon keep_path (const db::Path &, const db::CplxTrans &) { return db::Polygon (); }
+  db::Path keep_segment (const db::Path &, const db::CplxTrans &) { return db::Path (); }
+  bool allow_delete (const std::vector<lay::ObjectInstPath> &) { return false; }
+  bool allow_shapes (lay::CellViewRef &, unsigned int, const std::vector<db::Shape> &, const std::vector<db::Shape> &) { return false; }
+
+  bool allow_bindings (lay::CellViewRef &, const std::vector<int> &, const std::vector<db::properties_id_type> &) { return false; }
+  gsi::Callback f_veto_paste_bindings;
+  bool defer_paste (lay::CellViewRef &) { return false; }
+  bool allow_paste (lay::CellViewRef &, const std::vector<unsigned int> &, const std::vector<db::Shape> &) { return false; }
+  void preview_paste (lay::CellViewRef &, const std::vector<unsigned int> &, const std::vector<db::Shape> &) { }
+  db::Vector unsnapped_paste (lay::CellViewRef &, const std::vector<unsigned int> &, const std::vector<db::Shape> &) { return db::Vector (); }
+  void end_paste_preview (lay::CellViewRef &) { }
+  gsi::Callback f_preview_paste;
+  gsi::Callback f_snap_paste;
+  gsi::Callback f_end_paste_preview;
+  gsi::Callback f_can_defer_paste;
+  gsi::Callback f_veto_paste;
+  gsi::Callback f_veto_selection_boolean;
+  gsi::Callback f_veto_shapes;
+  gsi::Callback f_veto_point;
+  gsi::Callback f_veto_move;
+  gsi::Callback f_veto_delete;
+  gsi::Callback f_constrain;
+  gsi::Callback f_constrain_instance;
+  gsi::Callback f_path_polygon;
+  gsi::Callback f_path_route;
   gsi::Callback f_begin_create_shapes;
   gsi::Callback f_begin_new_shapes;
   gsi::Callback f_create_shape;
@@ -239,6 +282,130 @@ static void register_editor_hooks (EditorHooksImpl *hooks, const std::string &na
 }
 
 gsi::Class<EditorHooksImpl> decl_EditorHooks ("lay", "EditorHooks",
+  gsi::method ("preview_boolean", &edt::preview_boolean, gsi::arg ("background"), gsi::arg ("polygon"),
+               gsi::arg ("mode"), gsi::arg ("scratch"),
+    "@brief Returns the source handles and writes native Boolean replacements to empty detached Shapes.\n"
+    "Consume the handles before changing the background."
+  ) +
+  gsi::callback ("veto_move", &EditorHooksImpl::no_veto, &EditorHooksImpl::f_veto_move, gsi::arg ("tool"),
+    "@brief Optionally reject a guarded move or selection transform before opening its transaction.\n"
+    "For supported direct selections, implementing this method requests one final edit batch "
+    "before this callback. The tool is 'move' or 'partial'. Return true to refuse with end_edit "
+    "and no commit_edit. Whole objects then stay on the pointer and the next motion calls begin_edit again. A standalone transform brackets the batch with begin_edit and end_edit "
+    "without commit_edit. False leaves transaction validation in effect. Do not modify the "
+    "selection or database, reenter the editor, or retain temporary shape handles."
+  ) +
+  gsi::callback ("veto_delete", &EditorHooksImpl::allow_delete, &EditorHooksImpl::f_veto_delete, gsi::arg ("objects"),
+    "@brief Optionally reject a guarded Delete or Cut before opening its transaction.\n"
+    "Called between begin_edit and end_edit with the complete selection from the active cellview. "
+    "Paths may include nested or repeated references. Check each path before attributing a removal. "
+    "Return true to keep the selection and clipboard unchanged. False leaves transaction validation "
+    "in effect. Do not modify the selection or database, reenter the editor, or retain object handles."
+  ) +
+  gsi::callback ("veto_paste_bindings", &EditorHooksImpl::allow_bindings, &EditorHooksImpl::f_veto_paste_bindings,
+                 gsi::arg ("cv"), gsi::arg ("layers"), gsi::arg ("property_ids"),
+    "@brief Check for conflicting property bindings before a hierarchy paste.\n"
+    "The parallel arrays identify top-level property sets with known destinations. "
+    "A layer of -1 indicates an instance. Entries may be omitted or coalesced. "
+    "Only reject an unconditional conflict. Do not modify the layout or selection."
+  ) +
+  gsi::callback ("can_defer_paste", &EditorHooksImpl::defer_paste, &EditorHooksImpl::f_can_defer_paste, gsi::arg ("cv"),
+    "@brief Opt in to detached Paste and Duplicate for direct shapes.\n"
+    "Return true to defer insertion until the destination is known. This is checked again at placement, "
+    "before end_paste_preview, and false then cancels the paste. "
+    "Requires veto_paste. Do not modify the database or reenter the editor."
+  ) +
+  gsi::callback ("preview_paste", &EditorHooksImpl::preview_paste, &EditorHooksImpl::f_preview_paste,
+                 gsi::arg ("cv"), gsi::arg ("layer_indices"), gsi::arg ("shapes"),
+    "@brief Preview an interactive deferred Paste or Duplicate.\n"
+    "After opting in through can_defer_paste, receive the initial placement and snapped updates. "
+    "Parallel arrays give destination layout layer indices and temporary shapes in local database units. "
+    "Do not retain handles, modify the database or reenter the editor. A preview does not decide placement."
+  ) +
+  gsi::callback ("snap_paste", &EditorHooksImpl::unsnapped_paste, &EditorHooksImpl::f_snap_paste,
+                 gsi::arg ("cv"), gsi::arg ("layer_indices"), gsi::arg ("shapes"),
+    "@brief Suggest a shift for an interactive deferred Paste or Duplicate that follows the pointer.\n"
+    "Called with each motion before preview_paste. The arguments are the same. Return the shift for the "
+    "complete paste in local database units, or zero to keep it. A distance that is entered as a number is not "
+    "asked about. Do not retain handles, modify the database or reenter the editor."
+  ) +
+  gsi::callback ("end_paste_preview", &EditorHooksImpl::end_paste_preview, &EditorHooksImpl::f_end_paste_preview,
+                 gsi::arg ("cv"),
+    "@brief Clear a paste preview on cancellation, or at placement after the final can_defer_paste check and before veto_paste.\n"
+    "A numeric placement may differ from the last preview. Do not modify the database or reenter the editor."
+  ) +
+  gsi::callback ("veto_paste", &EditorHooksImpl::allow_paste, &EditorHooksImpl::f_veto_paste,
+                 gsi::arg ("cv"), gsi::arg ("layer_indices"), gsi::arg ("shapes"),
+    "@brief Return true to reject the complete paste before opening a transaction.\n"
+    "Parallel arrays give destination layout layer indices and final shapes in local database units. "
+    "There is no edit session. Do not retain handles, modify the database or reenter the editor. "
+    "False leaves transaction validation in effect."
+  ) +
+  gsi::callback ("veto_selection_boolean", &EditorHooksImpl::allow_shapes, &EditorHooksImpl::f_veto_selection_boolean,
+                 gsi::arg ("cv"), gsi::arg ("layer_index"), gsi::arg ("removed"), gsi::arg ("added"),
+    "@brief Return true to reject a guarded selection Boolean before opening its transaction.\n"
+    "The original shapes to remove and final polygons to insert are on the target cellview's layout layer, "
+    "in local database units. Stencils outside the target are excluded. There is no shape creation session. "
+    "Do not retain handles, modify the selection or database, or reenter the editor."
+  ) +
+  gsi::callback ("veto_shapes", &EditorHooksImpl::allow_shapes, &EditorHooksImpl::f_veto_shapes,
+                 gsi::arg ("cv"), gsi::arg ("layer_index"), gsi::arg ("removed"), gsi::arg ("added"),
+    "@brief Optionally reject a guarded box, path or polygon before opening its transaction.\n"
+    "During a shape creation session, this callback receives the target cellview and layout layer index, "
+    "the original shapes to remove and the final shapes to insert in local database units, including "
+    "combine-mode results. Return true to reject the shape with end_create_shapes and no commit_shapes. "
+    "The drawing stays open and the next input starts a new session with begin_create_shapes. "
+    "False leaves transaction validation in effect. A rejection there has the same result. Do not modify the database, reenter the editor "
+    "or retain shape handles beyond this call."
+  ) +
+  gsi::callback ("veto_point", &EditorHooksImpl::allow_point, &EditorHooksImpl::f_veto_point,
+                 gsi::arg ("tool"), gsi::arg ("shape"), gsi::arg ("view_trans"),
+    "@brief Optionally reject a click before it fixes a point of a guarded shape in Add mode.\n"
+    "The tool is 'path-start' for the first point of a path and 'path' for the following ones. "
+    "'box-start' and 'polygon-start' come with an empty box at the first point. 'polygon' comes with a path "
+    "of zero width along the edges fixed so far. The side of the interior is not known yet. "
+    "'path-via:' followed by the name of a via type asks for the path and the via at its last point. "
+    "Without a segment, all points of that path are the same. "
+    "The temporary shape is in local database units and already contains the new point, after any "
+    "correction by constrain. view_trans maps it to view micrometers. Return true to ignore the click. "
+    "A rejected first point ends the session with end_create_shapes. Later, the points already fixed stay "
+    "and the drawing continues. Only reject what no further point can repair, because the finished "
+    "shape is still checked by veto_shapes. Do not modify the database, reenter the editor or "
+    "retain the shape handle beyond this call."
+  ) +
+  gsi::callback ("path_polygon", &EditorHooksImpl::keep_path, &EditorHooksImpl::f_path_polygon,
+                 gsi::arg ("path"), gsi::arg ("view_trans"),
+    "@brief Optionally replace a guarded path with a polygon in Add mode.\n"
+    "The path includes the current width and end extensions. Input and output are local database units. "
+    "view_trans maps them to view micrometers. Return an empty polygon to keep the native path. "
+    "The first nonempty outline is used for the marker and shape preview. It is requested again "
+    "before insertion, including a segment ending at a via. Do not modify the layout or reenter the editor."
+  ) +
+  gsi::callback ("constrain_instance", &EditorHooksImpl::unconstrained_instance, &EditorHooksImpl::f_constrain_instance,
+                 gsi::arg ("instance"), gsi::arg ("target"), gsi::arg ("grid"), gsi::arg ("view_trans"),
+    "@brief Optionally adjusts the position of a new, guarded instance before create_instance.\n"
+    "The temporary instance (possibly an array) is in local database units, at the position of the "
+    "pointer. target is that displacement and grid the edit grid, both in micrometers. "
+    "Return a displacement in micrometers. It is ignored unless the result stays on the grid. "
+    "The same correction is requested again for the final click. Do not modify the database, reenter "
+    "the editor or retain the instance handle beyond this call."
+  ) +
+  gsi::callback ("path_route", &EditorHooksImpl::keep_segment, &EditorHooksImpl::f_path_route,
+                 gsi::arg ("path"), gsi::arg ("view_trans"),
+    "@brief Optionally supply all points of a guarded path in Add mode, with new bends before the pointer.\n"
+    "The last point of the path is the pointer after the grid, but before angle constraints. The others "
+    "are fixed by clicks. Return a path to replace all points, or an empty path to continue with constrain. "
+    "Only the points of the result are used. One click, Enter or via takes them, and one Backspace "
+    "removes them again. Input and output are local database units. view_trans maps them to view micrometers. "
+    "Do not modify the layout or reenter the editor."
+  ) +
+  gsi::callback ("constrain", &EditorHooksImpl::unconstrained, &EditorHooksImpl::f_constrain,
+                 gsi::arg ("tool"), gsi::arg ("target"), gsi::arg ("grid"), gsi::arg ("shape"), gsi::arg ("view_trans"),
+    "@brief Suggest a correction to the snapped input. Zero preserves the native proposal.\n"
+    "Target, grid and return vector are in view micrometers. Shape is a temporary DBU-space "
+    "candidate. For a move, target represents translation and candidates come from the edit batch. "
+    "This callback must not modify the database or open transactions."
+  ) +
   gsi::callback ("begin_create_shapes", &EditorHooksImpl::begin_create_shapes, &EditorHooksImpl::f_begin_create_shapes, gsi::arg ("cellview"), gsi::arg ("layer"),
     "@brief Shape creation protocol - begin session\n"
     "This method is called to initiate a shape creation session. The session is ended with "
@@ -534,3 +701,263 @@ gsi::Class<EditorHooksImpl> decl_EditorHooks ("lay", "EditorHooks",
 
 }
 
+namespace edt
+{
+
+bool
+request_binding_veto (EditorHooks *hook, lay::CellViewRef &cv, const std::vector<int> &layers, const std::vector<db::properties_id_type> &ids)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  return impl && impl->f_veto_paste_bindings.can_issue () &&
+         impl->f_veto_paste_bindings.issue<gsi::EditorHooksImpl, bool, lay::CellViewRef &, const std::vector<int> &, const std::vector<db::properties_id_type> &> (
+             &gsi::EditorHooksImpl::allow_bindings, cv, layers, ids);
+}
+
+bool
+can_defer_paste (EditorHooks *hook, lay::CellViewRef &cv)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  return impl && impl->f_veto_paste.can_issue () && impl->f_can_defer_paste.can_issue () &&
+         impl->f_can_defer_paste.issue<gsi::EditorHooksImpl, bool, lay::CellViewRef &> (&gsi::EditorHooksImpl::defer_paste, cv);
+}
+
+bool
+wants_paste_preview (EditorHooks *hook)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  return impl && impl->f_preview_paste.can_issue ();
+}
+
+void
+preview_paste (EditorHooks *hook, lay::CellViewRef &cv, const std::vector<unsigned int> &layers, const std::vector<db::Shape> &shapes)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  if (impl && impl->f_preview_paste.can_issue ()) {
+    impl->f_preview_paste.issue<gsi::EditorHooksImpl, lay::CellViewRef &, const std::vector<unsigned int> &, const std::vector<db::Shape> &> (
+        &gsi::EditorHooksImpl::preview_paste, cv, layers, shapes);
+  }
+}
+
+db::Vector
+snap_paste (EditorHooks *hook, lay::CellViewRef &cv, const std::vector<unsigned int> &layers, const std::vector<db::Shape> &shapes)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  if (impl && impl->f_snap_paste.can_issue ()) {
+    return impl->f_snap_paste.issue<gsi::EditorHooksImpl, db::Vector, lay::CellViewRef &, const std::vector<unsigned int> &, const std::vector<db::Shape> &> (
+        &gsi::EditorHooksImpl::unsnapped_paste, cv, layers, shapes);
+  }
+  return db::Vector ();
+}
+
+void
+end_paste_preview (EditorHooks *hook, lay::CellViewRef &cv)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  if (impl && impl->f_end_paste_preview.can_issue ()) {
+    impl->f_end_paste_preview.issue<gsi::EditorHooksImpl, lay::CellViewRef &> (&gsi::EditorHooksImpl::end_paste_preview, cv);
+  }
+}
+
+bool
+veto_paste (EditorHooks *hook, lay::CellViewRef &cv, const std::vector<unsigned int> &layers, const std::vector<db::Shape> &shapes)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  return impl && impl->f_veto_paste.can_issue () &&
+         impl->f_veto_paste.issue<gsi::EditorHooksImpl, bool, lay::CellViewRef &, const std::vector<unsigned int> &, const std::vector<db::Shape> &> (
+             &gsi::EditorHooksImpl::allow_paste, cv, layers, shapes);
+}
+
+bool
+wants_selection_boolean_veto (EditorHooks *hook)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  return impl && impl->f_veto_selection_boolean.can_issue ();
+}
+
+bool
+veto_selection_boolean (EditorHooks *hook, lay::CellViewRef &cv, unsigned int layer,
+                         const std::vector<db::Shape> &removed, const std::vector<db::Shape> &added)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  return impl && impl->f_veto_selection_boolean.can_issue () &&
+         impl->f_veto_selection_boolean.issue<gsi::EditorHooksImpl, bool, lay::CellViewRef &, unsigned int,
+                                   const std::vector<db::Shape> &, const std::vector<db::Shape> &> (
+             &gsi::EditorHooksImpl::allow_shapes, cv, layer, removed, added);
+}
+
+bool
+wants_shape_veto (EditorHooks *hook)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  return impl && impl->f_veto_shapes.can_issue ();
+}
+
+bool
+request_shape_veto (EditorHooks *hook, lay::CellViewRef &cv, unsigned int layer,
+                    const std::vector<db::Shape> &removed, const std::vector<db::Shape> &added)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  return impl && impl->f_veto_shapes.can_issue () &&
+         impl->f_veto_shapes.issue<gsi::EditorHooksImpl, bool, lay::CellViewRef &, unsigned int,
+                                   const std::vector<db::Shape> &, const std::vector<db::Shape> &> (
+             &gsi::EditorHooksImpl::allow_shapes, cv, layer, removed, added);
+}
+
+bool
+wants_delete_veto (EditorHooks *hook)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  return impl && impl->f_veto_delete.can_issue ();
+}
+
+bool
+request_delete_veto (EditorHooks *hook, const std::vector<lay::ObjectInstPath> &objects)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  return impl && impl->f_veto_delete.can_issue () &&
+         impl->f_veto_delete.issue<gsi::EditorHooksImpl, bool, const std::vector<lay::ObjectInstPath> &> (&gsi::EditorHooksImpl::allow_delete, objects);
+}
+
+bool
+wants_move_veto (EditorHooks *hook)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  return impl && impl->f_veto_move.can_issue ();
+}
+
+bool
+request_move_veto (EditorHooks *hook, const std::string &tool)
+{
+  auto impl = dynamic_cast<gsi::EditorHooksImpl *> (hook);
+  return impl && impl->f_veto_move.can_issue () &&
+         impl->f_veto_move.issue<gsi::EditorHooksImpl, bool, const std::string &> (&gsi::EditorHooksImpl::no_veto, tool);
+}
+
+db::Polygon
+request_path_polygon (const tl::weak_collection<EditorHooks> &hooks,
+                      const db::Path &path, const db::CplxTrans &view_trans)
+{
+  for (auto h = hooks.begin (); h != hooks.end (); ++h) {
+    auto hook = dynamic_cast<const gsi::EditorHooksImpl *> (h.operator-> ());
+    if (hook && hook->f_path_polygon.can_issue ()) {
+      try {
+        db::Polygon poly = hook->f_path_polygon.issue<gsi::EditorHooksImpl, db::Polygon, const db::Path &, const db::CplxTrans &> (
+            &gsi::EditorHooksImpl::keep_path, path, view_trans);
+        if (poly.vertices () >= 3) {
+          return poly;
+        }
+      } catch (tl::CancelException &) {
+        break;
+      } catch (tl::Exception &ex) {
+        tl::error << ex.msg ();
+      } catch (std::exception &ex) {
+        tl::error << ex.what ();
+      }
+    }
+  }
+  return db::Polygon ();
+}
+
+db::Path
+request_path_route (const tl::weak_collection<EditorHooks> &hooks,
+                    const db::Path &path, const db::CplxTrans &view_trans)
+{
+  for (auto h = hooks.begin (); h != hooks.end (); ++h) {
+    auto hook = dynamic_cast<const gsi::EditorHooksImpl *> (h.operator-> ());
+    if (hook && hook->f_path_route.can_issue ()) {
+      try {
+        db::Path routed = hook->f_path_route.issue<gsi::EditorHooksImpl, db::Path, const db::Path &, const db::CplxTrans &> (
+            &gsi::EditorHooksImpl::keep_segment, path, view_trans);
+        if (routed.points () >= 2) {
+          return routed;
+        }
+      } catch (tl::CancelException &) {
+        break;
+      } catch (tl::Exception &ex) {
+        tl::error << ex.msg ();
+      } catch (std::exception &ex) {
+        tl::error << ex.what ();
+      }
+    }
+  }
+  return db::Path ();
+}
+
+bool
+request_point_veto (const tl::weak_collection<EditorHooks> &hooks, const std::string &tool,
+                    const db::Shape &shape, const db::CplxTrans &view_trans)
+{
+  for (auto h = hooks.begin (); h != hooks.end (); ++h) {
+    auto hook = dynamic_cast<const gsi::EditorHooksImpl *> (h.operator-> ());
+    if (hook && hook->f_veto_point.can_issue ()) {
+      try {
+        if (hook->f_veto_point.issue<gsi::EditorHooksImpl, bool, const std::string &, const db::Shape &, const db::CplxTrans &> (
+              &gsi::EditorHooksImpl::allow_point, tool, shape, view_trans)) {
+          return true;
+        }
+      } catch (tl::CancelException &) {
+        break;
+      } catch (tl::Exception &ex) {
+        tl::error << ex.msg ();
+      } catch (std::exception &ex) {
+        tl::error << ex.what ();
+      }
+    }
+  }
+  return false;
+}
+
+db::DVector
+constrain_instance (const tl::weak_collection<EditorHooks> &hooks, const db::Instance &instance,
+                    const db::DPoint &target, const db::DVector &grid, const db::CplxTrans &view_trans)
+{
+  for (auto h = hooks.begin (); h != hooks.end (); ++h) {
+    auto hook = dynamic_cast<const gsi::EditorHooksImpl *> (h.operator-> ());
+    if (hook && hook->f_constrain_instance.can_issue ()) {
+      try {
+        db::DVector d = hook->f_constrain_instance.issue<gsi::EditorHooksImpl, db::DVector, const db::Instance &, const db::DPoint &,
+                                                         const db::DVector &, const db::CplxTrans &> (
+          &gsi::EditorHooksImpl::unconstrained_instance, instance, target, grid, view_trans);
+        if (d != db::DVector ()) {
+          return d;
+        }
+      } catch (tl::CancelException &) {
+        break;
+      } catch (tl::Exception &ex) {
+        tl::error << ex.msg ();
+      } catch (std::exception &ex) {
+        tl::error << ex.what ();
+      }
+    }
+  }
+  return db::DVector ();
+}
+
+db::DVector
+constrain (const tl::weak_collection<EditorHooks> &hooks, const std::string &tool,
+           const db::DPoint &target, const db::DVector &grid,
+           const db::Shape &shape, const db::CplxTrans &view_trans)
+{
+  for (auto h = hooks.begin (); h != hooks.end (); ++h) {
+    auto hook = dynamic_cast<const gsi::EditorHooksImpl *> (h.operator-> ());
+    if (hook && hook->f_constrain.can_issue ()) {
+      try {
+        db::DVector d = hook->f_constrain.issue<gsi::EditorHooksImpl, db::DVector, const std::string &, const db::DPoint &,
+                                               const db::DVector &, const db::Shape &, const db::CplxTrans &> (
+            &gsi::EditorHooksImpl::unconstrained, tool, target, grid, shape, view_trans);
+        if (d != db::DVector () && std::isfinite (d.x ()) && std::isfinite (d.y ())) {
+          return d;
+        }
+      } catch (tl::CancelException &) {
+        break;
+      } catch (tl::Exception &ex) {
+        tl::error << ex.msg ();
+      } catch (std::exception &ex) {
+        tl::error << ex.what ();
+      }
+    }
+  }
+  return db::DVector ();
+}
+
+} // namespace edt

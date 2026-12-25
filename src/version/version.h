@@ -49,7 +49,8 @@ const char *prg_author =
   ;
 
 const char *prg_about_text = 
-  "For feedback and bug reports mail to: contact@klayout.de\n"
+  "KLayout Penguin, a modified version of KLayout. Not made or endorsed by the KLayout project.\n"
+  "Report problems at https://github.com/PenguinEino/klayout-penguin/issues\n"
   "\n"
   "\n"
   "Copyright (C) 2006-2026 Matthias K\303\266fferlein\n"

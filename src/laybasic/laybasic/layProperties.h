@@ -28,6 +28,7 @@
 #include "laybasicCommon.h"
 #include "layEditable.h"
 
+#include <functional>
 #include <QFrame>
 #include <QIcon>
 
@@ -40,6 +41,15 @@ namespace lay
 {
 
 class Editable;
+
+// Optional interface for pages borrowing editor selection entries. Guarded
+// commits may clear every service's selection, including inactive pages.
+class LAYBASIC_PUBLIC PropertiesPageSelection
+{
+public:
+  virtual ~PropertiesPageSelection () { }
+  virtual std::function<bool ()> save_selection () = 0;
+};
 
 /**
  *  @brief An interface delivering all properties pages
@@ -204,6 +214,34 @@ public:
   }
 
   /**
+   *  @brief Tells the page whether changes are going to be applied to all objects
+   */
+  virtual void set_change_all (bool /*change_all*/) { }
+
+  /**
+   *  @brief Judges the entries as they are in the fields now
+   */
+  virtual void judge () { }
+
+  /**
+   *  @brief Returns false, if an entry can't be applied according to the last judgement
+   *
+   *  The page shows the reason itself. "judged" is emitted when this value may have changed.
+   */
+  virtual bool usable () const
+  {
+    return true;
+  }
+
+  /**
+   *  @brief Returns true, if something was typed that is not applied yet
+   */
+  virtual bool has_typed () const
+  {
+    return false;
+  }
+
+  /**
    *  @brief Return the Editable object that this properties page
    *  object was issued from.
    */
@@ -242,6 +280,11 @@ signals:
    *  @brief This signal is emitted if a value has been changed
    */
   void edited ();
+
+  /**
+   *  @brief This signal is emitted if the return value of "usable" may have changed
+   */
+  void judged ();
 
 private:
   db::Manager *mp_manager;

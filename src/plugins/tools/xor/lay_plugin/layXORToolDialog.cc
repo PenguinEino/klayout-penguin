@@ -32,6 +32,7 @@
 #include "dbLayoutUtils.h"
 #include "dbRegion.h"
 #include "dbDeepShapeStore.h"
+#include "dbEditGuard.h"
 #include "tlTimer.h"
 #include "tlProgress.h"
 #include "tlThreadedWorkers.h"
@@ -1081,6 +1082,12 @@ XORToolDialog::run_xor ()
   input_mode_t input_mode = (input_mode_t) mp_ui->input_layers_cbx->currentIndex ();
   output_mode_t output_mode = (output_mode_t) mp_ui->output_cbx->currentIndex ();
   region_mode_t region_mode = (region_mode_t) mp_ui->region_cbx->currentIndex ();
+
+  //  Layout output drops the undo history and is written without a transaction. Refuse it
+  //  before anything changes when a guard has to inspect the edits of this view.
+  if (output_mode != OMMarkerDatabase && output_mode != OMNone && db::EditGuard::attached (mp_view->manager ())) {
+    throw tl::Exception (tl::to_string (QObject::tr ("Protected edits cannot be undone after XOR into a layout. Send the output to a marker database instead")));
+  }
 
   int nworkers = mp_ui->threads->value ();
 

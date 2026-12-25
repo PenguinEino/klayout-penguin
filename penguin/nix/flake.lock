@@ -1,0 +1,68 @@
+{
+  "nodes": {
+    "nix-eda": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1794758471,
+        "narHash": "sha256-E+9uVDO7Fj+LNIIYVYEClT+ASNQAIq+C0+A9kYMhnIk=",
+        "owner": "fossi-foundation",
+        "repo": "nix-eda",
+        "rev": "42ace5607f0dd28fe08797a361fdab4e813d070b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "fossi-foundation",
+        "ref": "7.20.0",
+        "repo": "nix-eda",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1780734595,
+        "narHash": "sha256-DmTfP92QFYRLOGXlMIE54MAgxSJjDWocl3gRNOu72Os=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "9b696460ac78b5ccfc17c854d8c976f20456e943",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "ref": "nixos-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nix-eda": "nix-eda",
+        "nixpkgs": [
+          "nix-eda",
+          "nixpkgs"
+        ],
+        "tr1um": "tr1um"
+      }
+    },
+    "tr1um": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797390399,
+        "narHash": "sha256-Hw6k21CqGS3IzSG68d4HhQOooQaIO2+SMfXRP82t+V0=",
+        "owner": "OpenSUSI",
+        "repo": "TR-1um",
+        "rev": "2872e411554dd9bb9f9026a57c76228ce8782b0b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "OpenSUSI",
+        "ref": "dev",
+        "repo": "TR-1um",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

@@ -23,9 +23,7 @@
 #if defined(HAVE_QT)
 
 #include "edtPropertiesPages.h"
-#include "edtPropertiesPageUtils.h"
 #include "edtDialogs.h"
-#include "edtPropertiesPageUtils.h"
 #include "layDialogs.h"
 #include "layObjectInstPath.h"
 #include "layLayoutViewBase.h"
@@ -45,12 +43,8 @@ namespace edt
 
 ShapePropertiesPage::ShapePropertiesPage (const std::string &description, edt::Service *service, db::Manager *manager, QWidget *parent)
   : lay::PropertiesPage (parent, manager, service),
-    m_description (description), mp_service (service), m_enable_cb_callback (true)
+    ObjectPropertiesSelection (service), m_description (description), m_enable_cb_callback (true)
 {
-  m_selection_ptrs.reserve (service->selection_size ());
-  for (edt::EditableSelectionIterator s = service->begin_selection (); ! s.at_end (); ++s) {
-    m_selection_ptrs.push_back (s.operator-> ());
-  }
   m_prop_id = 0;
   mp_service->clear_highlights ();
 }
@@ -237,23 +231,6 @@ ShapePropertiesPage::update ()
 }
 
 void 
-ShapePropertiesPage::recompute_selection_ptrs (const std::vector<lay::ObjectInstPath> &new_sel)
-{
-  std::map<lay::ObjectInstPath, EditableSelectionIterator::pointer> ptrs;
-
-  for (EditableSelectionIterator pos = mp_service->begin_selection (); ! pos.at_end (); ++pos) {
-    ptrs.insert (std::make_pair (*pos, pos.operator-> ()));
-  }
-
-  m_selection_ptrs.clear ();
-  for (std::vector<lay::ObjectInstPath>::const_iterator s = new_sel.begin (); s != new_sel.end (); ++s) {
-    std::map<lay::ObjectInstPath, EditableSelectionIterator::pointer>::const_iterator pm = ptrs.find (*s);
-    tl_assert (pm != ptrs.end ());
-    m_selection_ptrs.push_back (pm->second);
-  }
-}
-
-void 
 ShapePropertiesPage::do_apply (bool current_only, bool relative, bool commit)
 {
   if (m_indexes.empty ()) {
@@ -402,9 +379,8 @@ ShapePropertiesPage::apply_change (const ChangeApplicator *applicator, unsigned 
       std::pair<bool, lay::ObjectInstPath> gs = mp_service->handle_guiding_shape_changes (new_sel[index], commit);
       if (gs.first) {
 
+        mp_service->select (new_sel[index], lay::Editable::Reset);
         new_sel[index] = gs.second;
-
-        mp_service->select (*pos, lay::Editable::Reset);
         mp_service->select (new_sel[index], lay::Editable::Add);
 
         update_required = true;

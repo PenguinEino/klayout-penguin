@@ -24,6 +24,8 @@
 #include "layClipDialog.h"
 
 #include "dbClip.h"
+#include "dbEditGuard.h"
+#include "dbManager.h"
 #include "antService.h"
 #include "tlException.h"
 #include "tlString.h"
@@ -179,39 +181,67 @@ BEGIN_PROTECTED
 
   }
 
-  //  large scale operation - do not provide undo (TODO: warn about that?)
-  view ()->manager ()->clear ();
+  //  Large scale operation: undo is not provided, unless a guard has to inspect the result
+  //  and keep the history.
+  bool guarded = db::EditGuard::attached (view ()->manager ());
+  if (guarded) {
+    if (! view ()->manager ()->is_enabled ()) {
+      throw tl::Exception (tl::to_string (QObject::tr ("Protected edits require undo buffering")));
+    }
+    view ()->cancel_edits ();
+    view ()->manager ()->transaction (tl::to_string (QObject::tr ("Clip")));
+  } else {
+    view ()->manager ()->clear ();
+  }
 
-  if (! clip_boxes.empty ()) {
+  db::cell_index_type clip_cell = cv.cell_index ();
 
-    std::sort (clip_boxes.begin (), clip_boxes.end ());
-    clip_boxes.erase (std::unique (clip_boxes.begin (), clip_boxes.end ()), clip_boxes.end ());
+  try {
 
-    std::vector<db::cell_index_type> new_cells = db::clip_layout (cv->layout (), cv->layout (), cv.cell_index (), clip_boxes, false);
+    if (! clip_boxes.empty ()) {
 
-    if (new_cells.size () > 1) {
+      std::sort (clip_boxes.begin (), clip_boxes.end ());
+      clip_boxes.erase (std::unique (clip_boxes.begin (), clip_boxes.end ()), clip_boxes.end ());
 
-      //  need to create a new master top cell
-      db::cell_index_type clip_top = cv->layout ().add_cell (clip_cell_name.c_str ());
-      db::Cell &clip_top_cell = cv->layout ().cell (clip_top);
+      std::vector<db::cell_index_type> new_cells = db::clip_layout (cv->layout (), cv->layout (), cv.cell_index (), clip_boxes, false);
 
-      for (std::vector <db::cell_index_type>::const_iterator cc = new_cells.begin (); cc != new_cells.end (); ++cc) {
-        clip_top_cell.insert (db::CellInstArray (db::CellInst (*cc), db::Trans ()));
+      if (new_cells.size () > 1) {
+
+        //  need to create a new master top cell
+        db::cell_index_type clip_top = cv->layout ().add_cell (clip_cell_name.c_str ());
+        db::Cell &clip_top_cell = cv->layout ().cell (clip_top);
+
+        for (std::vector <db::cell_index_type>::const_iterator cc = new_cells.begin (); cc != new_cells.end (); ++cc) {
+          clip_top_cell.insert (db::CellInstArray (db::CellInst (*cc), db::Trans ()));
+        }
+
+        clip_cell = clip_top;
+
+      } else if (new_cells.size () > 0 && new_cells [0] != cv.cell_index ()) {
+
+        //  it is sufficient to rename the new cell ..
+        cv->layout ().rename_cell (new_cells [0], cv->layout ().uniquify_cell_name (clip_cell_name.c_str ()).c_str ());
+
+        clip_cell = new_cells [0];
+
       }
 
-      //  select that cell as new cell
-      view ()->select_cell (clip_top, view ()->active_cellview_index ());
+    }
 
-    } else if (new_cells.size () > 0 && new_cells [0] != cv.cell_index ()) {
+    if (guarded) {
+      view ()->manager ()->commit ();
+    }
 
-      //  it is sufficient to rename the new cell ..
-      cv->layout ().rename_cell (new_cells [0], cv->layout ().uniquify_cell_name (clip_cell_name.c_str ()).c_str ());
+  } catch (...) {
+    if (guarded && view ()->manager ()->transacting ()) {
+      view ()->manager ()->cancel ();
+    }
+    throw;
+  }
 
-      //  select that cell as new cell
-      view ()->select_cell (new_cells [0], view ()->active_cellview_index ());
-
-    } 
-
+  //  select the clip as new cell, unless the guard has rolled it back
+  if (clip_cell != cv.cell_index () && cv->layout ().is_valid_cell_index (clip_cell)) {
+    view ()->select_cell (clip_cell, view ()->active_cellview_index ());
   }
 
   //  close this dialog

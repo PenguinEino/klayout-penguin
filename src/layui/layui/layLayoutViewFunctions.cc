@@ -35,6 +35,7 @@
 #include "laybasicConfig.h"
 
 #include "dbClipboard.h"
+#include "dbEditGuard.h"
 #include "dbRecursiveShapeIterator.h"
 #include "dbLayoutUtils.h"
 #include "dbPCellDeclaration.h"
@@ -121,13 +122,21 @@ LayoutViewFunctions::menu_activated (const std::string &symbol)
     return;
   }
 
+  if (view ()->move_service () && view ()->move_service ()->guarded_paste () &&
+      (symbol == "cm_delete" || symbol == "cm_cut" || symbol == "cm_duplicate" || symbol == "cm_duplicate_interactive")) {
+    view ()->cancel ();
+    return;
+  }
+
   if (symbol == "cm_show_properties") {
 
     view ()->show_properties ();
 
   } else if (symbol == "cm_delete") {
 
-    view ()->del ();
+    if (! view ()->try_del ()) {
+      return;
+    }
     //  because a "delete" might involve objects currently edited, we cancel the edit after we have deleted the object
     view ()->cancel ();
     view ()->clear_selection ();
@@ -167,7 +176,15 @@ LayoutViewFunctions::menu_activated (const std::string &symbol)
     do_cm_paste (true);
   } else if (symbol == "cm_cut") {
 
-    view ()->cut ();
+    // Preserve the virtual cut routing for the hierarchy and layer panels.
+    // A rejected object cut must not clear the user's selection.
+    if (! db::EditGuard::attached (view ()->manager ()) ||
+        (view ()->hierarchy_panel () && view ()->hierarchy_panel ()->has_focus ()) ||
+        (view ()->control_panel () && view ()->control_panel ()->has_focus ())) {
+      view ()->cut ();
+    } else if (! view ()->try_cut_objects ()) {
+      return;
+    }
     view ()->cancel (); //  see del() for reason why cancel is after cut
     view ()->clear_selection ();
 
@@ -785,6 +802,31 @@ LayoutViewFunctions::cm_cell_copy ()
   }
 }
 
+// Guard validation and rollback both need a transaction. A remembered "No"
+// from an earlier, unguarded edit must not bypass either one.
+static bool
+choose_undo_buffering (db::Manager *manager, const char *key, bool &supports_undo)
+{
+  supports_undo = manager && manager->is_enabled ();
+  if (supports_undo && ! db::EditGuard::attached (manager)) {
+    lay::TipDialog td (QApplication::activeWindow (),
+                       tl::to_string (QObject::tr ("Undo buffering for the following operation can be memory and time consuming.\nChoose \"Yes\" to use undo buffering or \"No\" for no undo buffering. Warning: in the latter case, the undo history will be lost.\n\nChoose undo buffering?")),
+                       key, lay::TipDialog::yesnocancel_buttons);
+    lay::TipDialog::button_type button = lay::TipDialog::null_button;
+    td.exec_dialog (button);
+    if (button == lay::TipDialog::cancel_button) {
+      return false;
+    }
+    supports_undo = button == lay::TipDialog::yes_button;
+  }
+
+  // Check again after the modal dialog, before cancelling edits or clearing history.
+  if (manager && db::EditGuard::attached (manager) && (! supports_undo || ! manager->is_enabled ())) {
+    throw tl::Exception (tl::to_string (QObject::tr ("Protected edits require undo buffering")));
+  }
+  return true;
+}
+
 void
 LayoutViewFunctions::cm_cell_flatten ()
 {
@@ -818,25 +860,9 @@ LayoutViewFunctions::cm_cell_flatten ()
       bool prune = true;
       if (options_dialog.exec_dialog (flatten_insts_levels, prune) && flatten_insts_levels != 0) {
 
-        bool supports_undo = true;
-
-        if (manager () && manager ()->is_enabled ()) {
-
-          lay::TipDialog td (QApplication::activeWindow (), 
-                             tl::to_string (tr ("Undo buffering for the following operation can be memory and time consuming.\nChoose \"Yes\" to use undo buffering or \"No\" for no undo buffering. Warning: in the latter case, the undo history will be lost.\n\nChoose undo buffering?")),
-                             "flatten-undo-buffering",
-                             lay::TipDialog::yesnocancel_buttons);
-
-          lay::TipDialog::button_type button = lay::TipDialog::null_button;
-          td.exec_dialog (button);
-          if (button == lay::TipDialog::cancel_button) {
-            return;
-          }
-
-          supports_undo = (button == lay::TipDialog::yes_button);
-
-        } else {
-          supports_undo = false;
+        bool supports_undo;
+        if (! choose_undo_buffering (manager (), "flatten-undo-buffering", supports_undo)) {
+          return;
         }
 
         view ()->cancel_edits ();
@@ -850,32 +876,44 @@ LayoutViewFunctions::cm_cell_flatten ()
           }
         }
 
-        db::Layout &layout = cv->layout ();
+        //  A later cell may fail (e.g. it is locked) after earlier cells were
+        //  flattened. Roll back instead of leaving a partial result for the
+        //  exception handler to commit.
+        try {
 
-        std::set<db::cell_index_type> child_cells;
-        for (std::vector<HierarchyControlPanel::cell_path_type>::const_iterator p = paths.begin (); p != paths.end (); ++p) {
-          if (p->size () > 0) {
-            layout.cell (p->back ()).collect_called_cells (child_cells);
+          db::Layout &layout = cv->layout ();
+
+          std::set<db::cell_index_type> child_cells;
+          for (std::vector<HierarchyControlPanel::cell_path_type>::const_iterator p = paths.begin (); p != paths.end (); ++p) {
+            if (p->size () > 0) {
+              layout.cell (p->back ()).collect_called_cells (child_cells);
+            }
           }
-        }
 
-        //  don't flatten cells which are child cells of the cells to flatten
-        std::set<db::cell_index_type> cells_to_flatten;
-        for (std::vector<HierarchyControlPanel::cell_path_type>::const_iterator p = paths.begin (); p != paths.end (); ++p) {
-          if (p->size () > 0 && child_cells.find (p->back ()) == child_cells.end ()) {
-            cells_to_flatten.insert (p->back ());
+          //  don't flatten cells which are child cells of the cells to flatten
+          std::set<db::cell_index_type> cells_to_flatten;
+          for (std::vector<HierarchyControlPanel::cell_path_type>::const_iterator p = paths.begin (); p != paths.end (); ++p) {
+            if (p->size () > 0 && child_cells.find (p->back ()) == child_cells.end ()) {
+              cells_to_flatten.insert (p->back ());
+            }
           }
-        }
 
-        for (std::set<db::cell_index_type>::const_iterator c = cells_to_flatten.begin (); c != cells_to_flatten.end (); ++c) {
-          db::Cell &target_cell = layout.cell (*c);
-          layout.flatten (target_cell, flatten_insts_levels, prune);
-        }
+          for (std::set<db::cell_index_type>::const_iterator c = cells_to_flatten.begin (); c != cells_to_flatten.end (); ++c) {
+            db::Cell &target_cell = layout.cell (*c);
+            layout.flatten (target_cell, flatten_insts_levels, prune);
+          }
 
-        layout.cleanup ();
+          layout.cleanup ();
 
-        if (supports_undo && manager ()) {
-          manager ()->commit ();
+          if (supports_undo && manager ()) {
+            manager ()->commit ();
+          }
+
+        } catch (...) {
+          if (supports_undo && manager () && manager ()->transacting ()) {
+            manager ()->cancel ();
+          }
+          throw;
         }
 
       }
@@ -1224,6 +1262,10 @@ LayoutViewFunctions::do_cm_duplicate (bool interactive)
   try {
     bool transient_mode = ! view ()->has_selection ();
     view ()->copy_view_objects ();
+    if (transient_mode && ! interactive) {
+      // A hover promoted by Copy is not a preselection to keep on veto.
+      view ()->clear_selection ();
+    }
     if (interactive) {
       view ()->paste_interactive (transient_mode);
     } else {
@@ -1283,6 +1325,11 @@ const int max_dirty_files = 15;
 void
 LayoutViewFunctions::cm_reload ()
 {
+  //  what is held at the pointer is in the layout already and would count as a change
+  if (view ()->transacting () && view ()->move_service () && view ()->move_service ()->pending_paste ()) {
+    view ()->cancel_esc ();
+  }
+
   std::vector <int> selected;
 
   if (view ()->cellviews () > 1) {
@@ -1352,7 +1399,21 @@ LayoutViewFunctions::cm_reload ()
 void
 LayoutViewFunctions::do_transform (const db::DCplxTrans &tr)
 {
-  view ()->transform (tr);
+  auto move = view ()->move_service ();
+  if (move && move->guarded_paste ()) {
+    // A second Apply needs the complete pasted selection and must not
+    // join an independent transaction opened by an end-edit hook.
+    if (! move->finish_paste (0, &tr) || ! view ()->has_selection () || view ()->manager ()->transacting ()) {
+      auto dialog = QApplication::activeModalWidget ();
+      if (auto options = dynamic_cast<MoveOptionsDialog *> (dialog)) {
+        options->reject ();
+      } else if (auto options = dynamic_cast<LayoutViewFunctionDialog *> (dialog)) {
+        options->reject ();
+      }
+    }
+  } else {
+    view ()->transform (tr);
+  }
 }
 
 void
@@ -1668,25 +1729,9 @@ LayoutViewFunctions::cm_copy_layer ()
   lay::DuplicateLayerDialog dialog (parent_widget ());
   if (dialog.exec_dialog (view (), m_copy_cva, m_copy_layera, m_copy_cvr, m_copy_layerr, m_duplicate_hier_mode, m_clear_before)) {
 
-    bool supports_undo = true;
-
-    if (manager () && manager ()->is_enabled ()) {
-
-      lay::TipDialog td (QApplication::activeWindow (), 
-                         tl::to_string (tr ("Undo buffering for the following operation can be memory and time consuming.\nChoose \"Yes\" to use undo buffering or \"No\" for no undo buffering. Warning: in the latter case, the undo history will be lost.\n\nChoose undo buffering?")),
-                         "copy-layer-undo-buffering",
-                         lay::TipDialog::yesnocancel_buttons);
-
-      lay::TipDialog::button_type button = lay::TipDialog::null_button;
-      td.exec_dialog (button);
-      if (button == lay::TipDialog::cancel_button) {
-        return;
-      }
-
-      supports_undo = (button == lay::TipDialog::yes_button);
-
-    } else {
-      supports_undo = false;
+    bool supports_undo;
+    if (! choose_undo_buffering (manager (), "copy-layer-undo-buffering", supports_undo)) {
+      return;
     }
 
     view ()->cancel ();
@@ -1798,8 +1843,9 @@ LayoutViewFunctions::cm_copy_layer ()
       }
 
     } catch (...) {
-      if (manager () && supports_undo) {
-        manager ()->commit ();
+      //  Never publish the cells copied before the failure.
+      if (manager () && supports_undo && manager ()->transacting ()) {
+        manager ()->cancel ();
       }
       throw;
     }
@@ -2226,7 +2272,8 @@ public:
     menu_entries.push_back (lay::separator ("cpc_group", at));
     menu_entries.push_back (lay::menu_item ("cm_copy", "copy:edit", at, tl::to_string (tr ("Copy(Ctrl+C)"))));
     menu_entries.push_back (lay::menu_item ("cm_cut", "cut:edit", at, tl::to_string (tr ("Cut(Ctrl+X)"))));
-    menu_entries.push_back (lay::menu_item ("cm_paste", "paste:edit", at, tl::to_string (tr ("Paste(Ctrl+V)"))));
+    menu_entries.push_back (lay::menu_item ("cm_paste_interactive", "paste:edit", at, tl::to_string (tr ("Paste(Ctrl+V)"))));
+    menu_entries.push_back (lay::menu_item ("cm_paste", "paste_in_place:edit", at, tl::to_string (tr ("Paste in Place"))));
     menu_entries.push_back (lay::menu_item ("cm_duplicate", "duplicate:edit", at, tl::to_string (tr ("Duplicate(Ctrl+B)"))));
 
     menu_entries.push_back (lay::separator ("modes_group", at));

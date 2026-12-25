@@ -347,6 +347,7 @@ private:
   lay::Dispatcher *mp_root;
   bool m_moving;
   bool m_keep_selection;
+  friend class MoveTrackerService;
   db::DPoint m_start, m_current;
   db::DPoint m_p1, m_p2;
   lay::RubberBox *mp_box;

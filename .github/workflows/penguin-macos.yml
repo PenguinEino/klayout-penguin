@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Penguin macOS
+run-name: macOS · ${{ inputs.suites }}
+
+# Started by hand only. A macOS minute costs ten Linux minutes of the
+# repository owner's monthly allowance. The gate job refuses repeated runs,
+# unrequested builds and runs over the monthly limit before macOS starts.
+"on":
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: "Suites separated by spaces (test_path_trials test_history). all is for the final check before merging."
+        required: true
+        type: string
+      build:
+        description: "Allow a C++ build when none is saved (up to 8 minutes)"
+        default: false
+        type: boolean
+      force:
+        description: "Repeat suites that already passed for this commit"
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  NIX_VERSION: 2.35.4
+  NIX_INSTALL_SHA256: 118c3dfa04bdc946b3f577365b9a295607142c9b920e2c07b184e266d62b1ee1
+
+jobs:
+  gate:
+    name: Budget and cache
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      key: ${{ steps.gate.outputs.key }}
+      suites: ${{ steps.gate.outputs.suites }}
+    steps:
+      # Credentials stay for the fetch below. Only names of blobs are needed.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: |
+            .github
+            penguin/tests
+
+      - id: gate
+        env:
+          SUITES: ${{ inputs.suites }}
+          BUILD: ${{ inputs.build }}
+          FORCE: ${{ inputs.force }}
+          PRIVATE: ${{ github.event.repository.private }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --quiet --depth=1 --filter=blob:none origin +refs/heads/main:refs/remotes/origin/main
+          /usr/bin/python3.12 -I .github/scripts/macos_gate.py
+
+  test:
+    name: Penguin macOS
+    needs: gate
+    runs-on: macos-26
+    timeout-minutes: 45
+    # Only an accepted run replaces an older commit's run of the same suites.
+    concurrency:
+      group: penguin-macos-${{ github.ref }}-${{ needs.gate.outputs.suites }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash
+        working-directory: klayout-penguin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: klayout-penguin
+          persist-credentials: false
+
+      - name: Install Nix
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://releases.nixos.org/nix/nix-$NIX_VERSION/install" -o "$RUNNER_TEMP/install-nix"
+          echo "$NIX_INSTALL_SHA256  $RUNNER_TEMP/install-nix" | shasum -a 256 -c -
+          cat > "$RUNNER_TEMP/nix.conf" <<'CONF'
+          experimental-features = nix-command flakes
+          extra-substituters = https://nix-cache.fossi-foundation.org
+          extra-trusted-public-keys = nix-cache.fossi-foundation.org:3+K59iFwXqKsL7BNu6Guy0v+uTlwsxYQxjspXzqLYQs=
+          max-jobs = auto
+          CONF
+          sh "$RUNNER_TEMP/install-nix" --daemon --yes --no-channel-add --nix-extra-conf-file "$RUNNER_TEMP/nix.conf"
+          echo /nix/var/nix/profiles/default/bin >> "$GITHUB_PATH"
+
+      - name: Fetch the EDA environment
+        env:
+          # Only raises the rate limit for the flake's public GitHub inputs.
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
+        run: ./penguin/env klayout -v
+
+      - name: Restore the native build
+        id: native
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: klayout-penguin/build-release
+          key: ${{ needs.gate.outputs.key }}
+
+      # Unchanged C++ files come from here when a build is needed.
+      - name: Restore compiled objects
+        if: steps.native.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ccache
+          key: penguin-ccache-v2-${{ hashFiles('klayout-penguin/penguin/nix/flake.lock') }}-${{ needs.gate.outputs.key }}
+          restore-keys: penguin-ccache-v2-${{ hashFiles('klayout-penguin/penguin/nix/flake.lock') }}-
+
+      - name: Build
+        if: steps.native.outputs.cache-hit != 'true'
+        env:
+          JOBS: 4
+          CCACHE_DIR: ${{ github.workspace }}/ccache
+          CCACHE_COMPILERCHECK: content
+          CCACHE_MAXSIZE: 400M
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
+        run: |
+          PENGUIN_CCACHE=$(nix build --no-link --print-out-paths "path:$PWD/penguin/nix#ccache" | grep -v -- '-man$')/bin
+          export PENGUIN_CCACHE
+          "$PENGUIN_CCACHE/ccache" --zero-stats
+          ./penguin/build
+          "$PENGUIN_CCACHE/ccache" --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
+          # Only the linked libraries are reused.
+          find build-release -name '*.o' -type f -delete
+
+      - name: Save compiled objects
+        if: steps.native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ccache
+          key: penguin-ccache-v2-${{ hashFiles('klayout-penguin/penguin/nix/flake.lock') }}-${{ needs.gate.outputs.key }}
+
+      - name: Save the native build
+        if: steps.native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: klayout-penguin/build-release
+          key: ${{ needs.gate.outputs.key }}
+
+      - name: Test
+        env:
+          SUITES: ${{ needs.gate.outputs.suites }}
+          PENGUIN_JOBS: 3
+          # Shared runners cannot give a meaningful latency.
+          PENGUIN_BENCHMARK: 0
+        run: |
+          [[ "$SUITES" == all ]] && SUITES=
+          ./penguin/test "$RUNNER_TEMP/results" $SUITES
+
+      - name: Summarize
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/results" 2>/dev/null || exit 0
+          {
+            echo "Commit: \`$GITHUB_SHA\`"
+            echo "Passed: $(grep -c '^PASS ' summary.txt)"
+            echo '```'
+            grep '^FAIL ' summary.txt || echo "No failed suite"
+            echo '```'
+            echo "Synthetic input only. Latency and physical input are not covered."
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Per-suite homes are only caches.
+          rm -rf home homes
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: penguin-macos-results
+          path: ${{ runner.temp }}/results
+          retention-days: 7
+          if-no-files-found: ignore

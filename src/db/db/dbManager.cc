@@ -22,6 +22,9 @@
 
 
 #include "dbObject.h"
+#include "dbEditGuard.h"
+#include "dbLayout.h"
+#include <algorithm>
 #include "dbStatic.h"
 #include "tlException.h"
 #include "tlAssert.h"
@@ -29,9 +32,236 @@
 #include "tlLog.h"
 
 #include <cstdio>
+#include <map>
+#include <memory>
+#include <optional>
 
 namespace db
 {
+
+// Guards are only used by interactive editors. Do not change the Manager
+// object layout: other plugins can link against the unmodified database ABI.
+static thread_local std::vector<EditGuard *> s_guards;
+
+// Keep the identities of the validators that took the before-edit snapshot.
+// An empty ID list marks a lost guard, even if another object reuses its ID.
+struct PreparedEdit
+{
+  explicit PreparedEdit (const std::vector<Manager::ident_t> &guards) : ids (guards) { }
+
+  std::vector<Manager::ident_t> ids;
+  std::optional<Manager::ident_t> preparing;
+  // The transaction owns the copies, never the observer. Releasing any
+  // prepared identity invalidates access even if another guard reuses its ID.
+  std::map<tl::id_type, std::unique_ptr<const Layout>> copies;
+  std::map<Manager::ident_t, tl::id_type> snapshots;
+};
+
+static thread_local std::map<Manager *, PreparedEdit> s_prepared;
+
+void EditGuard::capture_layout (const Layout &layout)
+{
+  auto it = s_prepared.find (manager ());
+  if (it == s_prepared.end () || it->second.ids.empty () || it->second.preparing != id ()
+      || layout.manager () != manager () || it->second.snapshots.count (id ())) {
+    throw tl::Exception ("Request one watched layout snapshot during edit or history preparation");
+  }
+
+  const auto key = tl::id_of (&layout);
+  auto &copy = it->second.copies [key];
+  if (! copy) {
+    // The copy constructor would attach to the live undo manager.
+    auto detached = std::make_unique<Layout> ();
+    *detached = layout;
+    copy = std::move (detached);
+  }
+  it->second.snapshots.emplace (id (), key);
+}
+
+const Layout *EditGuard::snapshot () const
+{
+  auto it = s_prepared.find (manager ());
+  if (it == s_prepared.end () || it->second.ids.empty ()) {
+    return nullptr;
+  }
+  const auto &snapshots = it->second.snapshots;
+  auto found = snapshots.find (id ());
+  return found == snapshots.end () ? nullptr : it->second.copies.at (found->second).get ();
+}
+
+// Callbacks may edit other managers. Only the outer commit owns this
+// manager's pending transaction, even if a script catches the exception.
+static thread_local std::map<Manager *, size_t> s_validating;
+
+struct ValidationScope
+{
+  Manager *manager;
+  explicit ValidationScope (Manager *m) : manager (m) { s_validating.emplace (m, 0); }
+  ~ValidationScope () { s_validating.erase (manager); }
+};
+
+static void reject_reentry (Manager *m)
+{
+  if (s_validating.count (m)) {
+    s_prepared.at (m).ids.clear ();
+    throw tl::Exception ("Cannot change transactions while validating an edit");
+  }
+  if (! m->transacting () && s_prepared.count (m)) {
+    s_prepared.at (m).ids.clear ();
+    throw tl::Exception ("Cannot change transactions while preparing an edit");
+  }
+}
+
+bool EditGuard::protection_intact (db::Manager *m)
+{
+  auto it = s_prepared.find (m);
+  return it != s_prepared.end () && ! it->second.ids.empty ();
+}
+
+tl::event<db::Manager *> &EditGuard::transaction_finished_event ()
+{
+  static thread_local tl::event<db::Manager *> finished;
+  return finished;
+}
+
+tl::event<db::Manager *> &EditGuard::transaction_interrupted_event ()
+{
+  static thread_local tl::event<db::Manager *> interrupted;
+  return interrupted;
+}
+
+tl::event<db::Manager *, EditGuard::HistoryFinishers *> &EditGuard::history_start_event ()
+{
+  static thread_local tl::event<db::Manager *, HistoryFinishers *> starting;
+  return starting;
+}
+
+EditGuard::EditGuard ()
+{
+  s_guards.push_back (this);
+}
+
+EditGuard::~EditGuard ()
+{
+  auto it = std::find (s_guards.begin (), s_guards.end (), this);
+  if (it != s_guards.end ()) {
+    s_guards.erase (it);
+  }
+}
+
+bool EditGuard::attached (db::Manager *m)
+{
+  for (auto guard : s_guards) {
+    if (guard->manager () == m) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Script callbacks can destroy guards or grow the registry. Never keep a
+// registry iterator or a guard pointer across a callback.
+static std::vector<Manager::ident_t> guard_ids (Manager *m)
+{
+  std::vector<Manager::ident_t> ids;
+  for (auto guard : s_guards) {
+    if (guard->manager () == m) {
+      ids.push_back (guard->id ());
+    }
+  }
+  return ids;
+}
+
+void EditGuard::prepare (db::Manager *m)
+{
+  // before_edit runs before m_opened is set. A nested transaction would
+  // consume the outer preparation and discard its saved redo branch.
+  auto pending = s_prepared.find (m);
+  if (pending != s_prepared.end ()) {
+    pending->second.ids.clear ();
+    throw tl::Exception ("Cannot start a transaction while preparing an edit");
+  }
+
+  auto ids = guard_ids (m);
+  if (ids.empty ()) {
+    return;
+  }
+
+  // Track releases before the first callback, including those of guards
+  // whose turn has not come yet. release_object invalidates the whole set.
+  s_prepared.emplace (m, ids);
+  try {
+    for (auto id : ids) {
+      if (! protection_intact (m)) {
+        break;
+      }
+      auto guard = dynamic_cast<EditGuard *> (m->object_by_id (id));
+      if (! guard) {
+        s_prepared.at (m).ids.clear ();
+        break;
+      }
+      s_prepared.at (m).preparing = id;
+      guard->before_edit ();
+      s_prepared.at (m).preparing.reset ();
+    }
+  } catch (...) {
+    s_prepared.erase (m);
+    throw;
+  }
+}
+
+void EditGuard::notify_rollback (db::Manager *m)
+{
+  // Selected shape handles may now point at unrelated objects. The native
+  // undo has completed, so it is safe for clients to drop those selections.
+  for (auto id : guard_ids (m)) {
+    if (auto guard = dynamic_cast<EditGuard *> (m->object_by_id (id))) {
+      try {
+        guard->rolled_back ();
+      } catch (...) {
+        tl::warn << "Failed to refresh selection after a rejected edit";
+      }
+    }
+  }
+}
+
+bool EditGuard::accepts (db::Manager *m, const std::string &description)
+{
+  // Transaction destructors also call commit. Never let script exceptions
+  // escape a destructor or turn a failed inspection into an accepted edit.
+  try {
+    auto ids = guard_ids (m);
+    auto prepared = s_prepared.find (m);
+    if (prepared == s_prepared.end ()) {
+      return ids.empty ();
+    }
+    if (prepared->second.ids.empty () || prepared->second.ids != ids) {
+      return false;
+    }
+    ValidationScope scope (m);
+    auto &generation = s_validating.at (m);
+    std::vector<size_t> checked;
+    for (auto id : ids) {
+      auto guard = dynamic_cast<EditGuard *> (m->object_by_id (id));
+      if (! guard || ! guard->validate (description) || ! protection_intact (m) || guard_ids (m) != ids) {
+        return false;
+      }
+      checked.push_back (generation);
+    }
+    const auto final_generation = generation;
+    for (size_t i = 0; i < ids.size (); ++i) {
+      auto guard = dynamic_cast<EditGuard *> (m->object_by_id (ids[i]));
+      if (! guard || ! guard->validate_final (description, checked[i] != final_generation)
+          || generation != final_generation || ! protection_intact (m) || guard_ids (m) != ids) {
+        return false;
+      }
+    }
+    return true;
+  } catch (...) {
+    tl::warn << "Edit validation failed, cancelling transaction";
+    return false;
+  }
+}
 
 Manager::Manager (bool enabled)
   : m_transactions (),
@@ -70,6 +300,14 @@ Manager::object_by_id (ident_t id)
 void 
 Manager::release_object (ident_t id)
 {
+  // A guard can detach in before_edit, before m_opened is set.
+  auto it = s_prepared.find (this);
+  if (it != s_prepared.end ()) {
+    auto &ids = it->second.ids;
+    if (std::find (ids.begin (), ids.end (), id) != ids.end ()) {
+      ids.clear ();
+    }
+  }
   m_id_table [id] = 0;
   m_unused_ids.push_back (id);
 }
@@ -91,10 +329,16 @@ Manager::next_id (db::Object *obj)
 void
 Manager::clear ()
 {
+  reject_reentry (this);
   tl_assert (! m_replay);
+  bool was_open = m_opened;
   m_opened = false;
   erase_transactions (m_transactions.begin (), m_transactions.end ());
   m_current = m_transactions.begin ();
+  if (was_open) {
+    s_prepared.erase (this);
+    EditGuard::transaction_finished_event () (this);
+  }
 }
 
 void
@@ -111,7 +355,12 @@ Manager::erase_transactions (transactions_t::iterator from, transactions_t::iter
 Manager::transaction_id_t 
 Manager::transaction (const std::string &description, transaction_id_t join_with)
 {
+  reject_reentry (this);
   if (m_enabled) {
+
+    if (m_opened) {
+      EditGuard::transaction_interrupted_event () (this);
+    }
 
     //  close transactions that are still open (was an assertion before)
     if (m_opened) {
@@ -121,6 +370,23 @@ Manager::transaction (const std::string &description, transaction_id_t join_with
 
     tl_assert (! m_replay);
 
+    // A second edit can start immediately after undo, before the UI has
+    // received any deferred geometry notifications.
+    EditGuard::prepare (this);
+    // Keep guarded operations isolated. Cancelling a joined transaction
+    // would also remove the earlier, already validated edit.
+    if (s_prepared.count (this)) {
+      // Keep a possible redo branch alive until the guard actually accepts
+      // the new operation. List insertion preserves existing iterators.
+      try {
+        m_current = m_transactions.insert (m_current, transaction_t (operations_t (), description));
+      } catch (...) {
+        s_prepared.erase (this);
+        throw;
+      }
+      m_opened = true;
+      return reinterpret_cast<transaction_id_t> (& *m_current);
+    }
     if (! m_transactions.empty () && reinterpret_cast<transaction_id_t> (& m_transactions.back ()) == join_with) {
       if (! description.empty ()) {
         m_transactions.back ().second = description;
@@ -143,6 +409,9 @@ Manager::transaction (const std::string &description, transaction_id_t join_with
 Manager::transaction_id_t 
 Manager::last_transaction_id () const
 {
+  if (m_opened) {
+    return reinterpret_cast<transaction_id_t> (& *m_current);
+  }
   return m_transactions.empty () ? 0 : reinterpret_cast<transaction_id_t> (& m_transactions.back ());
 }
 
@@ -168,9 +437,29 @@ Manager::transaction_id_for_redo () const
   }
 }
 
+Manager::transaction_id_t
+Manager::join_undo (transaction_id_t previous, transaction_id_t current)
+{
+  reject_reentry (this);
+  tl_assert (! m_opened && ! m_replay);
+  if (previous && current && transaction_id_for_undo () == current) {
+    auto item = std::prev (m_current);
+    if (item != m_transactions.begin ()) {
+      auto prior = std::prev (item);
+      if (reinterpret_cast<transaction_id_t> (&*prior) == previous) {
+        prior->first.splice (prior->first.end (), item->first);
+        m_transactions.erase (item);
+        return previous;
+      }
+    }
+  }
+  return current;
+}
+
 void
 Manager::cancel ()
 {
+  reject_reentry (this);
   //  equivalent to commit and undo. But takes care that an empty commit is not followed by undo
   //  (which would undo the previous transaction!)
   if (m_enabled) {
@@ -180,13 +469,27 @@ Manager::cancel ()
     m_opened = false;
 
     if (m_current->first.begin () != m_current->first.end ()) {
-      ++m_current;
-      undo ();
+      // Rollback is unconditional, even if validation lost its guard.
+      m_replay = true;
+      try {
+        apply_operations (m_current->first, true);
+      } catch (...) {
+        m_replay = false;
+        s_prepared.erase (this);
+        clear ();
+        EditGuard::transaction_finished_event () (this);
+        return;
+      }
+      m_replay = false;
     }
 
-    //  wipe following history as we don't want the cancelled operation to be redoable
-    erase_transactions (m_current, m_transactions.end ());
-    m_current = m_transactions.end ();
+    // Cancel only the pending transaction. A guarded edit rejected after
+    // undo must leave the previous redo operation accessible.
+    auto next = std::next (m_current);
+    erase_transactions (m_current, next);
+    m_current = next;
+    s_prepared.erase (this);
+    EditGuard::transaction_finished_event () (this);
 
   }
 }
@@ -194,94 +497,169 @@ Manager::cancel ()
 void 
 Manager::commit ()
 {
+  reject_reentry (this);
   if (m_enabled) {
 
     tl_assert (m_opened);
     tl_assert (! m_replay);
+    if (! m_current->first.empty () && ! EditGuard::accepts (this, m_current->second)) {
+      cancel ();
+      EditGuard::notify_rollback (this);
+      return;
+    }
     m_opened = false;
 
     //  delete transactions that are empty
     if (m_current->first.begin () != m_current->first.end ()) {
       ++m_current;
-    } else {
       erase_transactions (m_current, m_transactions.end ());
       m_current = m_transactions.end ();
+    } else {
+      auto next = std::next (m_current);
+      erase_transactions (m_current, next);
+      m_current = next;
     }
+    s_prepared.erase (this);
+    EditGuard::transaction_finished_event () (this);
 
   }
 }
 
-void 
+void
 Manager::undo ()
 {
-  //  anything to undo?
-  if (m_current == m_transactions.begin ()) {
-    return;
-  }
+  replay (true);
+}
 
-  tl_assert (! m_opened);
-  tl_assert (! m_replay);
+void
+Manager::redo ()
+{
+  replay (false);
+}
 
-  m_replay = true;
-  --m_current;
-
-  tl::RelativeProgress progress (tl::to_string (tr ("Undoing")), m_current->first.size (), 10);
-
+static bool inspect_history (Manager *m, const std::vector<Manager::ident_t> &ids, bool before, bool undo)
+{
   try {
-
-    for (operations_t::reverse_iterator o = m_current->first.rbegin (); o != m_current->first.rend (); ++o) {
-
-      tl_assert (o->second->is_done ());
-      db::Object *obj = object_by_id (o->first);
-      tl_assert (obj != 0);
-      obj->undo (o->second);
-      o->second->set_done (false);
-
-      ++progress;
-
+    for (auto id : ids) {
+      auto guard = dynamic_cast<EditGuard *> (m->object_by_id (id));
+      if (before) {
+        s_prepared.at (m).preparing = id;
+      }
+      const bool ok = guard && guard->history (before, undo);
+      s_prepared.at (m).preparing.reset ();
+      if (! ok || ! EditGuard::protection_intact (m)
+          || s_validating.at (m) != 0 || guard_ids (m) != ids) {
+        return false;
+      }
     }
-
-    m_replay = false;
-
+    return true;
   } catch (...) {
-    m_replay = false;
-    clear ();
+    tl::warn << "History validation failed, refusing replay";
+    return false;
   }
 }
 
-void 
-Manager::redo ()
+bool
+Manager::check_history (const std::vector<ident_t> &ids, bool before, bool undo)
 {
-  //  anything to redo?
-  if (m_current == m_transactions.end ()) {
+  // Geometry methods only queue inverse operations while transacting. Give
+  // callbacks a private, uncommittable transaction so even a write followed
+  // by an exception can be reversed without joining the replayed item.
+  ValidationScope scope (this);
+  auto cursor = m_current;
+  m_current = m_transactions.insert (cursor, transaction_t ());
+  m_replay = false;
+  m_opened = true;
+  bool accepted = inspect_history (this, ids, before, undo);
+  m_opened = false;
+  m_replay = true;
+  if (! m_current->first.empty ()) {
+    apply_operations (m_current->first, true);
+    accepted = false;
+  }
+  erase_transactions (m_current, cursor);
+  m_current = cursor;
+  return accepted;
+}
+
+// Separate pending notifications allow an observer to replay another manager.
+static thread_local std::map<Manager *, tl::event<bool>> s_history_results;
+
+tl::event<bool> *EditGuard::history_result_event (Manager *manager)
+{
+  auto it = s_history_results.find (manager);
+  return it == s_history_results.end () ? nullptr : &it->second;
+}
+
+void
+Manager::replay (bool undo)
+{
+  reject_reentry (this);
+  if (m_current == (undo ? m_transactions.begin () : m_transactions.end ())) {
     return;
   }
+  tl_assert (! m_opened && ! m_replay);
 
-  tl_assert (! m_opened);
-  tl_assert (! m_replay);
-
-  tl::RelativeProgress progress (tl::to_string (tr ("Redoing")), m_current->first.size (), 10);
-
+  auto item = undo ? std::prev (m_current) : m_current;
+  auto ids = guard_ids (this);
+  if (! ids.empty ()) {
+    s_prepared.emplace (this, ids);
+    s_history_results.emplace (this, tl::event<bool> ());
+  }
+  EditGuard::HistoryFinishers finish;
+  bool retained = false;
+  bool failed = false;
+  m_replay = true;
   try {
-
-    m_replay = true;
-    for (operations_t::iterator o = m_current->first.begin (); o != m_current->first.end (); ++o) {
-
-      tl_assert (! o->second->is_done ());
-      db::Object *obj = object_by_id (o->first);
-      tl_assert (obj != 0);
-      obj->redo (o->second);
-      o->second->set_done (true);
-
-      ++progress;
-
+    if (! ids.empty ()) {
+      EditGuard::history_start_event () (this, &finish);
     }
-    ++m_current;
-    m_replay = false;
-
+    if (ids.empty () || check_history (ids, true, undo)) {
+      apply_operations (item->first, undo);
+      if (ids.empty () || check_history (ids, false, undo)) {
+        m_current = undo ? item : std::next (item);
+        retained = true;
+      } else {
+        // Keep both branches and their IDs. Restore the operation flags as
+        // well as the geometry before allowing another history request.
+        apply_operations (item->first, ! undo);
+      }
+    }
   } catch (...) {
-    m_replay = false;
+    // A failed inverse may have left partial changes. Keep the save warning.
+    failed = true;
+  }
+  if (! ids.empty ()) {
+    s_history_results.at (this) (retained || failed);
+    s_history_results.erase (this);
+  }
+  m_replay = false;
+  s_prepared.erase (this);
+  if (failed) {
     clear ();
+  }
+  for (auto &notify : finish) {
+    notify (retained || failed);
+  }
+}
+
+void
+Manager::apply_operations (operations_t &operations, bool undo)
+{
+  tl::RelativeProgress progress (tl::to_string (undo ? tr ("Undoing") : tr ("Redoing")), operations.size (), 10);
+  auto it = undo ? operations.end () : operations.begin ();
+  while (it != (undo ? operations.begin () : operations.end ())) {
+    auto o = undo ? --it : it++;
+    tl_assert (o->second->is_done () == undo);
+    db::Object *obj = object_by_id (o->first);
+    tl_assert (obj != 0);
+    if (undo) {
+      obj->undo (o->second);
+    } else {
+      obj->redo (o->second);
+    }
+    o->second->set_done (! undo);
+    ++progress;
   }
 }
 
@@ -378,6 +756,10 @@ Manager::last_queued (db::Object *object)
   tl_assert (m_opened);
   tl_assert (! m_replay);
 
+  // Keep shape inserts from silently extending a previous validator's op.
+  if (object && s_validating.count (this)) {
+    return 0;
+  }
   if (m_current == m_transactions.end () || m_current->first.empty () || (object && m_current->first.back ().first != object->id ())) {
     return 0;
   } else {
@@ -402,6 +784,10 @@ Manager::queue (db::Object *object, db::Op *op)
     }
 
     m_current->first.push_back (std::make_pair (object->id (), op));
+    auto validating = s_validating.find (this);
+    if (validating != s_validating.end ()) {
+      ++validating->second;
+    }
 
   }
 }

@@ -94,8 +94,9 @@ ZoomService::mouse_press_event (const db::DPoint &p, unsigned int buttons, bool 
 {
   if (! prio && (buttons & lay::RightButton) != 0) {
 
-    mp_view->stop_redraw (); // TODO: how to restart if zoom is aborted?
+    // Keep rendering behind the rubber band so Esc leaves a complete view.
     if ((buttons & lay::ShiftButton) != 0) {
+      mp_view->stop_redraw ();
       begin_pan (p);
     } else {
       begin (p);

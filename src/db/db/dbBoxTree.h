@@ -823,6 +823,11 @@ public:
     return m_objects.insert (o);
   }
 
+  void restore (size_t index, const Obj &o)
+  {
+    m_objects.restore (index, o);
+  }
+
   /**
    *  @brief reserve space for a given number of elements
    */

@@ -45,6 +45,7 @@ extern EDT_PUBLIC std::string cfg_edit_text_string;
 extern EDT_PUBLIC std::string cfg_edit_text_size;
 extern EDT_PUBLIC std::string cfg_edit_text_halign;
 extern EDT_PUBLIC std::string cfg_edit_text_valign;
+extern EDT_PUBLIC std::string cfg_edit_path_keep_width;  //  view only, set by scripts
 extern EDT_PUBLIC std::string cfg_edit_path_width;
 extern EDT_PUBLIC std::string cfg_edit_path_ext_type;
 extern EDT_PUBLIC std::string cfg_edit_path_ext_var_begin;

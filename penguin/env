@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Run a command in the TR-1um environment: penguin/env command [argument...]
+# It is the flake in penguin/nix. PENGUIN_EDA names the directory of another one with a shell tr1um.
+set -euo pipefail
+eda=$(cd "${PENGUIN_EDA:-$(dirname "$0")/nix}" && pwd)
+[[ -f $eda/flake.nix ]] || { echo "No flake.nix in $eda" >&2; exit 1; }
+# With path: Nix copies this directory only. Without it, Nix copies the whole repository.
+exec nix develop --no-write-lock-file "path:$eda#tr1um" -c "$@"

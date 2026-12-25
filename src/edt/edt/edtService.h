@@ -26,6 +26,7 @@
 #define HDR_edtService
 
 #include "edtCommon.h"
+#include "dbEditGuard.h"
 
 #include "layEditorServiceBase.h"
 #include "layPlugin.h"
@@ -36,11 +37,13 @@
 #include "layEditorUtils.h"
 #include "tlColor.h"
 #include "dbLayout.h"
+#include "dbClipboard.h"
 #include "dbShape.h"
 #include "edtConfig.h"
 #include "tlAssert.h"
 #include "tlException.h"
 
+#include <map>
 #include <set>
 #include <vector>
 
@@ -63,6 +66,23 @@ class EDT_PUBLIC ClipboardData
 {
 public:
   ClipboardData () { }
+};
+
+// Record only properties of top-level clipboard items. Replaying the
+// clipboard to inspect them could instantiate library PCells.
+class SelectionClipboard : public db::ClipboardValue<ClipboardData>
+{
+public:
+  typedef db::properties_id_type Id;
+  std::map<db::LayerProperties, std::set<Id>, db::LPLogicalLessFunc> shapes;
+  std::set<Id> deep_instances;
+  std::vector<std::pair<std::string, Id> > references;
+};
+
+// The ordinary paste receiver also accepts this subtype. Mark direct copies
+// before ClipboardData flattens the source path and loses that distinction.
+class DirectShapeClipboard : public SelectionClipboard
+{
 };
 
 // -------------------------------------------------------------
@@ -169,6 +189,11 @@ public:
    *  @brief "copy" operation
    */
   virtual void copy ();
+
+  db::DVector edit_grid () const
+  {
+    return m_edit_grid == db::DVector () ? m_global_grid : m_edit_grid;
+  }
 
   /**
    *  @brief Begin a "move" operation
@@ -369,6 +394,31 @@ public:
   virtual bool key_event (unsigned int /*key*/, unsigned int /*buttons*/);
 
   /**
+   *  @brief True, while an object is drawn that the user has begun with a click
+   *
+   *  Undo and Redo then belong to the drawing and not to the layout.
+   */
+  bool is_drawing () const
+  {
+    return m_editing && ! m_immediate;
+  }
+
+  /**
+   *  @brief Takes back the last input of the drawing, like the Backspace key
+   */
+  void undo_step ();
+
+  /**
+   *  @brief Repeats the input that was taken back last, if there is any
+   */
+  void redo_step ();
+
+  /**
+   *  @brief True, if redo_step has something to repeat
+   */
+  virtual bool can_redo_step () const { return false; }
+
+  /**
    *  @brief Implement the mouse mode: deactivate mouse mode
    */
   virtual void deactivated ();
@@ -458,6 +508,7 @@ protected:
    *  Will call selection_to_view() and invalidate the selection.
    */
   void geometry_changing ();
+  void suspend_selection (db::Manager *, db::EditGuard::HistoryFinishers *);
 
   /**
    *  @brief starts editing at the given point.
@@ -516,6 +567,11 @@ protected:
   virtual void do_delete () { }
 
   /**
+   *  @brief Repeats the input that do_delete has taken back
+   */
+  virtual void do_redo () { }
+
+  /**
    *  @brief Reimplemented by the specific implementation of the shape editors
    *
    *  This method is called when the object is finished.
@@ -524,6 +580,13 @@ protected:
    *  In the latter case, first the mouse click is delivered and then "do_finish_edit" is called.
    */
   virtual void do_finish_edit (bool /*accept*/) { }
+
+  /**
+   *  @brief Reimplemented by the specific implementation of the shape editors
+   *
+   *  This method is called before the first input that follows a rejected "do_finish_edit" (see "keep_editing").
+   */
+  virtual void do_resume_edit () { }
 
   /**
    *  @brief Reimplemented by the specific implementation of the shape editors
@@ -677,6 +740,32 @@ protected:
   void finish_editing (bool accept);
 
   /**
+   *  @brief Keeps the edit operation open because the finished object was rejected
+   *
+   *  To be called from do_finish_edit() after restoring a state that further input can continue from.
+   */
+  void keep_editing ()
+  {
+    m_rejected = true;
+  }
+
+  /**
+   *  @brief Ignores the current mouse click, which must have left no trace
+   *
+   *  To be called from do_begin_edit(), which then starts nothing, or from do_mouse_click().
+   *  Also disarms the double click that may follow. It would finish without the rejected point.
+   */
+  void reject_click ()
+  {
+    m_click_rejected = true;
+  }
+
+  /**
+   *  @brief Calls do_resume_edit() if the last attempt to finish was rejected
+   */
+  void resume_editing ();
+
+  /**
    *  @brief Gets the toolbox widget or 0 if none is registered
    */
   lay::EditorOptionsPage *toolbox_widget ();
@@ -699,11 +788,21 @@ protected:
 private:
   friend class EditableSelectionIterator;
 
+  void clear_selection_entries ();
+  bool erase_selection_entry (const lay::ObjectInstPath &obj);
+
   //  The layout view that the editor service is attached to
   lay::LayoutViewBase *mp_view;
 
   //  The marker objects representing the selection
-  std::vector<std::pair<const lay::ObjectInstPath *, lay::ViewObject *> > m_markers;
+  typedef std::vector<std::pair<const lay::ObjectInstPath *, lay::ViewObject *> > Markers;
+  Markers m_markers;
+
+  friend class ShapePaste;
+  db::DVector snap_marker_to_grid (const db::DVector &v, bool &snapped, const Markers &markers) const;
+  db::DTrans snapped_move (const db::DPoint &start, const db::DPoint &p, lay::angle_constraint_type ac,
+                           db::DFTrans orientation, const Markers &markers);
+  Markers moving_markers () const;
 
   //  Marker for the transient selection
   lay::ViewObject *mp_transient_marker;
@@ -722,6 +821,12 @@ private:
 
   //  True, if editing is in progress.
   bool m_editing;
+
+  //  True, if the last attempt to finish was rejected and no input has followed yet.
+  bool m_rejected;
+
+  //  True, if the last mouse press was rejected. Motion does not reset it.
+  bool m_click_rejected;
 
   //  True, if on the first mouse move an immediate do_begin_edit should be issued.
   bool m_immediate;
@@ -788,6 +893,8 @@ private:
    *  @brief Update m_markers with the new transformation to reflect the movement
    */
   void move_markers (const db::DTrans &t);
+
+  friend class MoveTrackerService;
 
   /**
    *  @brief Copy the selected rulers to the clipboard

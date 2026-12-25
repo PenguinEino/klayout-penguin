@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Use a fresh KLayout process per suite. Preserve evidence even on failures.
+# penguin/test [output] [suite...]: named suites skip the audit and native checks.
+# PENGUIN_JOBS=N runs suites side by side, each with its own KLayout home.
+# Several KLayouts then share the tests of a long suite, see penguin/tests/shards.py.
+# PENGUIN_WHOLE=1 gives each suite only one. The longest of the previous runs start first.
+# PENGUIN_TIMES names that record. PENGUIN_SHUFFLE=<text> mixes the tests of each suite.
+# PENGUIN_SLOT=command is put before each suite, to share a machine between runs.
+# It sees PENGUIN_TIMED=1 for a suite with the marker "# penguin: timed", which judges a speed.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+if [[ ${PDK:-} != TR-1um || -z ${KLAYOUT_PATH:-} ]]; then
+  exec "$root/penguin/env" "$root/penguin/test" "$@"
+fi
+out=${1:-$root/build-penguin/results/test-$(date +%Y%m%d-%H%M%S)}
+if [[ $# -gt 0 ]]; then shift; fi
+for name in "$@"; do
+  [[ $name =~ ^test_[a-z0-9_]+$ && -f penguin/tests/$name.py ]] || { echo "Unknown suite: $name" >&2; exit 2; }
+done
+export root PENGUIN_JOBS=${PENGUIN_JOBS:-1}
+[[ $PENGUIN_JOBS =~ ^[1-9][0-9]*$ ]] || { echo "Invalid PENGUIN_JOBS: $PENGUIN_JOBS" >&2; exit 2; }
+mkdir -p "$(dirname "$out")"
+mkdir "$out"
+export PENGUIN_RESULTS=$(cd "$out" && pwd)
+export PENGUIN_HOME="$PENGUIN_RESULTS/home" PENGUIN_PARTS="$PENGUIN_RESULTS/parts"
+export QT_QPA_PLATFORM=offscreen
+mkdir "$PENGUIN_HOME" "$PENGUIN_PARTS"
+echo "Results: $PENGUIN_RESULTS"
+if [[ $(uname) == Darwin ]]; then sum=(shasum -a 256) so=dylib
+else
+  sum=(sha256sum) so=so
+  export PENGUIN_LAYOUT="$root/penguin/linux/mac_layout.py"
+fi
+library() { if [[ $so == dylib ]]; then echo "build-release/libklayout_$1.0.dylib"; else echo "build-release/libklayout_$1.so.0"; fi; }
+{
+  if [[ $(uname) == Darwin ]]; then
+    sw_vers
+    sysctl hw.model machdep.cpu.brand_string hw.memsize hw.ncpu
+  else
+    uname -sr
+    grep -m1 '^model name' /proc/cpuinfo
+    grep -m1 '^MemTotal' /proc/meminfo
+    echo "nproc: $(nproc)"
+  fi
+  if [[ -d .git || -f .git ]]; then git rev-parse HEAD; git status --short; fi
+  echo "$PDK_ROOT/$PDK"
+  klayout -v
+  "${sum[@]}" "$(library db)" "$(library laybasic)" "$(library layui)" "$(library lay)" "$(library edt)" \
+    "$PDK_ROOT/$PDK"/libs.tech/klayout/tech/{drc/run.drc,lvs/run.lvs} \
+    penguin/python/penguin/*.py penguin/xschem/*.tcl penguin/tests/*.py
+} > "$PENGUIN_RESULTS/build.txt"
+run_suite() {
+  local name=$1
+  shift
+  local log="$PENGUIN_RESULTS/$name.log"
+  echo "Running $name"
+  if "$@" >"$log" 2>&1 && ! grep -Eq '^(ERROR:|FAILED|Warning: Duplicate GSI|.*skipped=)' "$log"; then
+    echo "PASS $name" | tee -a "$PENGUIN_RESULTS/summary.txt"
+  else
+    tail -20 "$log" >&2
+    echo "FAIL $name" | tee -a "$PENGUIN_RESULTS/summary.txt"
+  fi
+}
+run_test() {
+  # test_name:2/6 is the second of six KLayouts for this suite.
+  local job=$1 name=${1%%:*} part=1 parts=1 code=0 ended limit=600
+  unset PENGUIN_CLAIMS
+  if [[ $job == *:* ]]; then
+    part=${job#*:} parts=${job#*/} part=${part%/*} limit=300
+    export PENGUIN_CLAIMS="$PENGUIN_PARTS/$name.claims"
+    mkdir -p "$PENGUIN_CLAIMS"
+  fi
+  local own="$PENGUIN_PARTS/$name.$part" log="$PENGUIN_RESULTS/$name.log"
+  if [[ $PENGUIN_JOBS -gt 1 ]]; then
+    export PENGUIN_HOME="$PENGUIN_RESULTS/homes/$name.$part"
+    mkdir -p "$PENGUIN_HOME"
+  fi
+  # Suites of the strict modes start in Enforce. This marker asks for the product's own default.
+  if grep -q '^# penguin: default mode' "$root/penguin/tests/$name.py"; then unset PENGUIN_MODE
+  else export PENGUIN_MODE=Enforce; fi
+  # Most suites were written for devices that bring their own well and taps.
+  # Such layouts stay supported. This marker asks for the bare PCells of the product.
+  if grep -q '^# penguin: default devices' "$root/penguin/tests/$name.py"; then unset PENGUIN_DEVICES
+  else export PENGUIN_DEVICES=wrapped; fi
+  if timed_suite "$name"; then export PENGUIN_TIMED=1; else unset PENGUIN_TIMED; fi
+  if grep -q '^# penguin: in order' "$root/penguin/tests/$name.py"; then unset PENGUIN_SHUFFLE; fi
+  echo "Running $job"
+  PENGUIN_UNITS="$own.jsonl" ${PENGUIN_SLOT:-} bash -c 'timed "$@"' _ "$own.seconds" \
+    timeout -k 5 "$limit" "$root/penguin/run" -nc -z -rm "$root/penguin/tests/shards.py" \
+    -r "$root/penguin/tests/$name.py" >"$own.log" 2>&1 || code=$?
+  echo "$code" >"$own.end"
+  mv "$own.end" "$own.code"
+  # The part that ends last judges the suite. A part that never ends leaves it without a verdict.
+  ended=("$PENGUIN_PARTS/$name".*.code)
+  [[ ${#ended[@]} == "$parts" ]] && mkdir "$PENGUIN_PARTS/$name.judged" 2>/dev/null || return 0
+  if ! python3 "$root/penguin/suites.py" judge "$PENGUIN_PARTS" "$name" "$parts" "$log"; then code=1
+  elif grep -E '^(ERROR:|FAILED|Warning: Duplicate GSI|.*skipped=)' "$log" >&2; then code=1
+  else code=0; fi
+  if [[ $code == 0 ]]; then echo "PASS $name"; else echo "FAIL $name"; fi | tee -a "$PENGUIN_RESULTS/summary.txt"
+}
+timed_suite() { grep -q '^# penguin: timed' "$root/penguin/tests/$1.py"; }
+timed() {
+  # Without the wait for a slot.
+  local file=$1 start code=0
+  shift
+  start=$(date +%s)
+  "$@" || code=$?
+  echo "$(($(date +%s) - start))" >"$file"
+  return "$code"
+}
+finish() {
+  # A suite that never reported, because one of its parts never ended, is a failure too.
+  local passed
+  passed=$(grep -c '^PASS ' "$PENGUIN_RESULTS/summary.txt" || true)
+  echo "Passed $passed of $1"
+  [[ $passed == "$1" ]]
+}
+export -f run_suite run_test timed timed_suite
+export PENGUIN_TIMES=${PENGUIN_TIMES:-$HOME/.cache/klayout-penguin/test-times.json}
+selected=$#
+if [[ $selected == 0 ]]; then
+  for file in penguin/tests/test_*.py; do set -- "$@" "$(basename "$file" .py)"; done
+fi
+expected=$#
+# Concurrent first starts of Xschem race to create this directory and exit 1.
+mkdir -p "$HOME/.xschem"
+signoff() { run_suite signoff ${PENGUIN_SLOT:-} python3 ./penguin/audit.py "$PENGUIN_RESULTS"; }
+early=
+if [[ $selected == 0 && -n ${PENGUIN_SLOT:-} ]]; then
+  # The audit reads only what these two suites leave. With slots it need not wait for the others.
+  early=$PENGUIN_RESULTS/.all-suites-ended
+  {
+    until [[ -e $early || $(grep -cE '^(PASS|FAIL) test_(channels|gui)$' "$PENGUIN_RESULTS/summary.txt") == 2 ]]; do
+      sleep 1
+    done 2>/dev/null
+    signoff
+  } &
+fi
+python3 penguin/suites.py plan "$PENGUIN_TIMES" "$PENGUIN_JOBS" "$@" >"$PENGUIN_PARTS/plan"
+places=$PENGUIN_JOBS
+# The slots hold the others back. Suites that judge a speed use none, and must not keep them waiting here.
+if [[ -n ${PENGUIN_SLOT:-} ]]; then
+  while read -r job; do if timed_suite "${job%%:*}"; then places=$((places + 1)); fi; done <"$PENGUIN_PARTS/plan"
+fi
+xargs -P "$places" -I{} bash -c 'run_test {}' <"$PENGUIN_PARTS/plan" || true
+python3 penguin/suites.py remember "$PENGUIN_TIMES" "$PENGUIN_PARTS" || true
+if [[ $selected != 0 ]]; then finish "$expected"; exit; fi
+if [[ -n $early ]]; then
+  touch "$early"
+  wait
+else signoff; fi
+if [[ $(uname) != Darwin ]]; then
+  # These build against the macOS frameworks and measure its trackpad.
+  echo "Only on macOS, not run here: navigation window_dispatch kicad motion soak"
+  finish "$((expected + 1))"
+  exit
+fi
+expected=$((expected + 4))
+run_suite navigation ./penguin/nav/test.sh "$root/build-release"
+run_suite window_dispatch ./penguin/nav/window_dispatch.sh "$root/build-release"
+run_suite kicad ./penguin/nav/kicad_compare.sh
+if [[ ${PENGUIN_BENCHMARK:-1} == 1 ]]; then
+  run_suite motion ./penguin/nav/measure.sh "$PENGUIN_RESULTS/motion"
+  run_suite soak ./penguin/nav/soak.sh "$PENGUIN_RESULTS/soak"
+  expected=$((expected + 2))
+fi
+finish "$expected"

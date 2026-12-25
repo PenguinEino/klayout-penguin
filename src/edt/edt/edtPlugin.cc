@@ -23,7 +23,10 @@
 
 #include "layDispatcher.h"
 #include "layLayoutViewBase.h"
+#include "layMove.h"
 #include "layEditorOptionsPage.h"
+#include "layTextInfo.h"
+#include "dbPolygonTools.h"
 #include "edtPlugin.h"
 #include "edtConfig.h"
 #include "edtService.h"
@@ -433,6 +436,90 @@ static tl::RegisteredClass<lay::PluginDeclaration> config_decl30 (
   "edt::PartialService"
 );
 
+class GuardedMoveTracker : public MoveTrackerService, public lay::MovePreflight, public lay::SelectionPreflight, public lay::PasteProvider, public lay::SelectionProbe
+{
+public:
+  explicit GuardedMoveTracker (lay::LayoutViewBase *view) : MoveTrackerService (view) { }
+
+  std::unique_ptr<lay::DeferredPaste> prepare_paste (bool interactive) override
+  {
+    return prepare_shape_paste (view (), interactive);
+  }
+
+  bool veto_move (lay::Editables &editables) override
+  {
+    return preflight (editables);
+  }
+
+  bool holds_move () const override
+  {
+    return holding ();
+  }
+
+  bool veto_selection (lay::Editables &editables, Action action, const db::DCplxTrans &tr) override
+  {
+    return preflight (editables, action, tr);
+  }
+
+  bool probe_selection (lay::Editable &editable, const db::DPoint &p, bool &hit) override
+  {
+    if (dynamic_cast<edt::PartialService *> (&editable)) {
+      return true;
+    }
+    auto service = dynamic_cast<edt::Service *> (&editable);
+    if (! service) {
+      return false;
+    }
+
+    double l = service->catch_distance ();
+    db::DBox search = db::DBox (p, p).enlarged (db::DVector (l, l));
+    if (! service->selection_bbox ().touches (search)) {
+      return true;
+    }
+
+    lay::TransformationVariants tv (view ());
+    lay::TextInfo text_info (view ());
+    const db::DCplxTrans &vp = view ()->viewport ().trans ();
+
+    std::vector<lay::ObjectInstPath> selection;
+    service->get_selection (selection);
+
+    for (auto s = selection.begin (); s != selection.end () && ! hit; ++s) {
+
+      const lay::CellView &cv = view ()->cellview (s->cv_index ());
+      const db::Layout &layout = cv->layout ();
+      db::CplxTrans trans = db::CplxTrans (layout.dbu ()) * cv.context_trans () * s->trans ();
+
+      auto variants = s->is_cell_inst () ? tv.per_cv (s->cv_index ()) : tv.per_cv_and_layer (s->cv_index (), s->layer ());
+      if (! variants) {
+        continue;
+      }
+
+      for (auto t = variants->begin (); t != variants->end () && ! hit; ++t) {
+        if (s->is_cell_inst ()) {
+          //  like a click, take the whole frame of the instance
+          db::box_convert<db::CellInst, false> bc (layout);
+          hit = (*t * (trans * s->back ().bbox (bc))).touches (search);
+        } else if (s->shape ().is_text ()) {
+          db::Text text;
+          s->shape ().text (text);
+          hit = text_info.bbox (trans * text, vp * *t).transformed (*t).touches (search);
+        } else {
+          hit = (*t * (trans * s->shape ().bbox ())).touches (search);
+          if (hit && (s->shape ().is_polygon () || s->shape ().is_path ())) {
+            db::Polygon polygon;
+            s->shape ().polygon (polygon);
+            hit = db::interact (polygon.transformed (trans).transformed (*t), search);
+          }
+        }
+      }
+
+    }
+
+    return true;
+  }
+};
+
 class MoveTrackerPluginDeclaration
   : public lay::PluginDeclaration
 {
@@ -444,7 +531,7 @@ public:
 
   virtual lay::Plugin *create_plugin (db::Manager * /*manager*/, lay::Dispatcher * /*root*/, lay::LayoutViewBase *view) const
   {
-    return new edt::MoveTrackerService (view);
+    return new GuardedMoveTracker (view);
   }
 };
 

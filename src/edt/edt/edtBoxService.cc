@@ -23,6 +23,7 @@
 
 #include "edtBoxService.h"
 
+#include "dbEditGuard.h"
 #include "layLayoutViewBase.h"
 #include "layEditorOptionsPage.h"
 
@@ -64,6 +65,15 @@ BoxService::do_begin_edit (const db::DPoint &p)
   m_p1 = m_p2 = pp;
 
   open_editor_hooks ();
+  if ((mouse_buttons () & (lay::ShiftButton | lay::ControlButton)) == 0) {
+    m_p1 = m_p2 = constrain_shape ("box-start", pp, get_box ());
+  }
+
+  if (veto_point ("box-start", get_box ())) {
+    close_editor_hooks (false);
+    reject_click ();
+    return;
+  }
 
   set_edit_marker (new lay::Marker (view (), cv_index ()));
   update_marker ();
@@ -87,6 +97,7 @@ BoxService::function (const std::string &name, const std::string &value)
         dim = db::DVector (fabs (dim.x ()) * 0.5, fabs (dim.y ()) * 0.5);
       }
       m_p2 = m_p1 + dim;
+      update_marker ();
 
       finish_editing (true);
 
@@ -140,6 +151,13 @@ BoxService::update_marker ()
     }
     call_editor_hooks (editor_hooks (), &edt::EditorHooks::end_new_shapes);
   }
+}
+
+//  Only the start can be taken back. The tool stays.
+void
+BoxService::do_delete ()
+{
+  edit_cancel ();
 }
 
 void
@@ -198,6 +216,9 @@ BoxService::do_mouse_move (const db::DPoint &p)
   set_cursor (lay::Cursor::cross);
   m_p2 = ps;
   m_centered = centered;
+  if (! centered && ! snap_square) {
+    m_p2 = constrain_shape ("box", m_p2, get_box ());
+  }
   update_marker ();
 }
 
@@ -211,9 +232,13 @@ BoxService::do_mouse_click (const db::DPoint &p)
 void 
 BoxService::do_finish_edit (bool /*accept*/)
 {
-  deliver_shape (get_box ());
-  commit_recent ();
-  close_editor_hooks (true);
+  //  A box under check is flat where the script lets it grow only along a border.
+  //  That is no shape yet, and it would be invisible.
+  const db::Box box = get_box ();
+  const bool flat = (box.width () == 0 || box.height () == 0) && combine_mode () == CM_Add &&
+                    ! editor_hooks ().empty () && manager () && db::EditGuard::attached (manager ());
+  //  After a rejection the first corner stays and the next click tries another opposite corner.
+  finish_shape (! flat && deliver_shape (box));
 }
 
 void 

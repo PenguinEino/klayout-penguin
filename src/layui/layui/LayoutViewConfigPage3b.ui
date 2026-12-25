@@ -39,6 +39,67 @@
        </widget>
       </item>
       <item>
+       <widget class="QLabel" name="scroll_bindings">
+        <property name="wordWrap"><bool>true</bool></property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="drag_bindings">
+        <property name="wordWrap"><bool>true</bool></property>
+        <property name="text">
+         <string>Pan with a right or middle drag, or hold right while scrolling.
+Box zoom: hold Option and right-drag down and right. Press Esc to cancel.</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="edge_auto_pan">
+        <property name="text"><string>Auto-pan at canvas edges during Penguin drawing and protected edits</string></property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QFrame" name="kicad_zoom_speed_frame" >
+        <layout class="QHBoxLayout" >
+         <property name="margin" >
+          <number>0</number>
+         </property>
+         <property name="spacing" >
+          <number>6</number>
+         </property>
+         <item>
+          <widget class="QLabel" name="kicad_zoom_speed_label" >
+           <property name="text" >
+            <string>Scroll zoom speed</string>
+           </property>
+           <property name="buddy" >
+            <cstring>kicad_zoom_speed_sb</cstring>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QSpinBox" name="kicad_zoom_speed_sb" >
+           <property name="toolTip" >
+            <string>Adjust zoom speed for mouse wheel and two-finger scrolling. Pinch zoom is unchanged.</string>
+           </property>
+           <property name="specialValueText" >
+            <string>Auto</string>
+           </property>
+           <property name="maximum" >
+            <number>10</number>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QLabel" name="kicad_zoom_speed_hint" >
+           <property name="text" >
+            <string>1 is slowest. Auto = 10. Pinch speed stays the same.</string>
+           </property>
+          </widget>
+         </item>
+        </layout>
+       </widget>
+      </item>
+      <item>
        <widget class="QFrame" name="frame" >
         <property name="frameShape" >
          <enum>QFrame::NoFrame</enum>
@@ -71,6 +132,12 @@
           </widget>
          </item>
         </layout>
+       </widget>
+      </item>
+      <item>
+       <widget class="QPushButton" name="restore_navigation">
+        <property name="text"><string>Restore Zoom and Pan Defaults</string></property>
+        <property name="autoDefault"><bool>false</bool></property>
        </widget>
       </item>
      </layout>
@@ -123,6 +190,10 @@
  <layoutdefault spacing="6" margin="11" />
  <tabstops>
   <tabstop>alt_mouse_wheel_mode_cbx</tabstop>
+  <tabstop>edge_auto_pan</tabstop>
+  <tabstop>kicad_zoom_speed_sb</tabstop>
+  <tabstop>pan_distance_le</tabstop>
+  <tabstop>restore_navigation</tabstop>
  </tabstops>
  <resources/>
  <connections/>

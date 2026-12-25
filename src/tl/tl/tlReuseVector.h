@@ -26,6 +26,7 @@
 #define HDR_tlReuseVector
 
 #include <stdlib.h>
+#include <algorithm>
 #include <iterator>
 #include <type_traits>
 #include <utility>
@@ -407,13 +408,24 @@ public:
   {
     tl_assert (can_allocate ());
 
-    size_type r = m_next_free;
+    return allocate_at (m_next_free);
+  }
+
+  size_type next_free () const { return m_next_free; }
+
+  size_type allocate_at (size_type r)
+  {
+    tl_assert (r < m_used.size () && ! m_used [r]);
     m_used [r] = true;
 
-    if (r >= m_last_used) {
+    //  An empty interval can be anchored at any former slot. Undo may
+    //  restore a different slot while earlier holes remain available.
+    if (m_size == 0) {
+      m_first_used = r;
       m_last_used = r + 1;
-    }
-    if (r < m_first_used) {
+    } else if (r >= m_last_used) {
+      m_last_used = r + 1;
+    } else if (r < m_first_used) {
       m_first_used = r;
     }
 
@@ -429,6 +441,14 @@ public:
   bool can_allocate () const
   {
     return (m_next_free < m_used.size ());
+  }
+
+  //  Append unused slots up to n. The lowest free slot stays valid.
+  void extend (size_type n)
+  {
+    if (n > m_used.size ()) {
+      m_used.resize (n, false);
+    }
   }
 
   void deallocate (size_type n) 
@@ -740,6 +760,36 @@ public:
     return mp_start [n];
   }
   
+  size_type next_free () const
+  {
+    return mp_rdata ? mp_rdata->next_free () : size ();
+  }
+
+  //  Restore a previously erased element without consuming an earlier hole.
+  void restore (size_type n, const value_type &value)
+  {
+    size_type e = size_type (mp_finish - mp_start);
+    if (n >= e) {
+      //  Undoing Shapes::clear drops the layer created afterwards, so redo
+      //  rebuilds a fresh vector and may restore past its current end.
+      if (n >= capacity ()) {
+        reserve (std::max (n + 1, e * 2));
+      }
+      if (! mp_rdata) {
+        mp_rdata = new ReuseData (e);
+      }
+      mp_rdata->extend (n + 1);
+      mp_finish = mp_start + n + 1;
+    }
+    tl_assert (mp_rdata && ! mp_rdata->is_used (n));
+    new (mp_start + n) value_type (value);
+    mp_rdata->allocate_at (n);
+    if (! mp_rdata->can_allocate ()) {
+      delete mp_rdata;
+      mp_rdata = 0;
+    }
+  }
+
   /**
    *  @brief Insert one element into the container
    */

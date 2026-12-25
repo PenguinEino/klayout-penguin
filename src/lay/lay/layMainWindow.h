@@ -686,6 +686,13 @@ public slots:
 
   void update_action_states ();
   void cancel ();
+  /**
+   *  @brief Rolls back a transaction left open by a failed operation
+   *
+   *  Ends drags and clears the selections afterwards, as these may refer to
+   *  objects the rollback removed.
+   */
+  void rollback_transaction ();
   void redraw ();
   void exit ();
   void close_current_view ();
@@ -743,6 +750,11 @@ protected:
   bool eventFilter (QObject *watched, QEvent *event);
 
 private:
+  void replay_history (bool undo, int steps);
+  void cancel_pending_paste ();
+  void cancel_placement ();
+  void transaction_interrupted (db::Manager *manager);
+
   lay::Dispatcher m_dispatcher;
 
   TextProgressDelegate m_text_progress;

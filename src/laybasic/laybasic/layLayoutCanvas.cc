@@ -25,6 +25,8 @@
 #  include <QPainter>
 #  include <QApplication>
 #  include <QWheelEvent>
+#  include <QKeySequence>
+#  include <QAction>
 #endif
 
 #include "tlTimer.h"
@@ -33,13 +35,19 @@
 #include "layLayoutCanvas.h"
 #include "layRedrawThread.h"
 #include "layLayoutViewBase.h"
+#include "layAbstractMenu.h"
+#include "layDispatcher.h"
 #include "layEditorOptionsPage.h"
 #include "layMarker.h"
 #if defined(HAVE_QT)
 #  include "gtf.h"
+#  if defined(Q_OS_MACOS) && QT_VERSION >= 0x050600
+#    include "layTrackpadNavigation.h"
+#  endif
 #endif
 
 #include "layBitmapsToImage.h"
+#include "layBitmapRenderer.h"
 
 #include <sstream>
 #include <algorithm>
@@ -161,7 +169,10 @@ LayoutCanvas::LayoutCanvas (lay::LayoutViewBase *view)
     m_drawing_finished (false),
     m_do_update_image_dm (this, &LayoutCanvas::do_update_image),
     m_do_end_of_drawing_dm (this, &LayoutCanvas::do_end_of_drawing),
-    m_image_cache_size (1)
+    m_image_cache_size (1),
+    m_spotlight_color (0),
+    m_spotlight_percent (0),
+    m_layer_focus_percent (0)
 {
   //  The gamma value used for subsampling: something between 1.8 and 2.2.
   m_gamma = 2.0;
@@ -233,6 +244,55 @@ LayoutCanvas::init_ui (QWidget *parent)
 
     widget ()->setAttribute (Qt::WA_NoSystemBackground);
 
+#if defined(Q_OS_MACOS) && QT_VERSION >= 0x050600
+    if (mp_view && (mp_view->options () & lay::LayoutViewBase::LV_NoZoom) == 0) {
+      new TrackpadNavigation (mp_view);
+    }
+#endif
+
+  }
+}
+#endif
+
+#if defined(HAVE_QT)
+/**
+ *  @brief Backspace does what the Delete key does
+ *
+ *  The keyboard of a notebook has no Delete key of its own. A menu item has a single key only, and
+ *  as a menu key Backspace would not reach a drawing which takes back its last point. So this is
+ *  called when no menu item and no tool took the key.
+ */
+static void
+backspace_as_delete (lay::LayoutViewBase *view)
+{
+  //  In a drawing tool the key only takes back points. One too many must not delete a selected object.
+  std::string mode = view->mode_name ();
+  if (mode != "select" && mode != "move" && mode != "partial") {
+    return;
+  }
+
+  lay::Dispatcher *dispatcher = view->dispatcher ();
+  const std::string path ("edit_menu.delete");
+  lay::AbstractMenu *menu = dispatcher ? dispatcher->menu () : 0;
+  if (! menu || ! menu->is_valid (path)) {
+    return;
+  }
+
+  //  Another key for Delete, or another use of one of the two keys, is a choice of the user.
+  //  Such an item may be disabled now. Then Qt passes its key on to the canvas.
+  bool is_default = false;
+  std::map<std::string, std::string> shortcuts = menu->get_shortcuts (false);
+  for (auto s = shortcuts.begin (); s != shortcuts.end (); ++s) {
+    QKeySequence keys (tl::to_qstring (s->second));
+    if (s->first == path) {
+      is_default = (keys == QKeySequence (Qt::Key_Delete));
+    } else if (keys == QKeySequence (Qt::Key_Backspace) || keys == QKeySequence (Qt::Key_Delete)) {
+      return;
+    }
+  }
+
+  if (is_default) {
+    menu->action (path)->qaction ()->trigger ();
   }
 }
 #endif
@@ -240,6 +300,15 @@ LayoutCanvas::init_ui (QWidget *parent)
 void
 LayoutCanvas::key_event (unsigned int key, unsigned int buttons)
 {
+#if defined(HAVE_QT)
+  //  The cell list passes its keys on to the canvas. There Backspace must not delete anything.
+  if (int (key) == lay::KeyBackspace && buttons == 0 && widget () && widget ()->hasFocus () &&
+      ! (QApplication::keyboardModifiers () & Qt::MetaModifier)) {
+    backspace_as_delete (mp_view);
+    return;
+  }
+#endif
+
   if (int (key) == lay::KeyTab || int (key) == lay::KeyBacktab) {
     auto page = first_toolbox_widget ();
     if (page) {
@@ -428,6 +497,7 @@ LayoutCanvas::prepare_drawing ()
     }
 
     mp_image->fill (m_background);
+    m_spotlight_image.reset (0);
 
     //  Cancel any pending "finish" event so there is no race between finish and restart (important for caching)
     m_do_end_of_drawing_dm.cancel (); 
@@ -536,10 +606,89 @@ LayoutCanvas::free_resources ()
   }
 }
 
+bool
+LayoutCanvas::set_layer_focus (const std::set<std::pair<int, int> > &layers, unsigned int percent)
+{
+  if (percent == m_layer_focus_percent && (percent == 0 || layers == m_layer_focus)) {
+    return false;
+  }
+
+  m_layer_focus = layers;
+  m_layer_focus_percent = percent;
+  return true;
+}
+
+void
+LayoutCanvas::set_spotlight (const std::vector<db::DPolygon> &lit, tl::Color color, unsigned int percent)
+{
+  percent = std::min (percent, 100u);
+  if (percent == 0 && m_spotlight_percent == 0) {
+    return;
+  }
+
+  m_spotlight = lit;
+  m_spotlight_color = color.rgb ();
+  m_spotlight_percent = percent;
+  m_spotlight_image.reset (0);
+
+  //  The layout bitmaps stay valid. Only the static image is composed again.
+  touch ();
+}
+
+void
+LayoutCanvas::apply_spotlight (const lay::Viewport &vp, tl::PixelBuffer &image) const
+{
+  if (m_spotlight_percent == 0) {
+    return;
+  }
+
+  unsigned int width = std::min (vp.width (), image.width ());
+  unsigned int height = std::min (vp.height (), image.height ());
+
+  lay::Bitmap lit (vp.width (), vp.height (), 1.0, 1.0);
+  lay::BitmapRenderer renderer (vp.width (), vp.height (), 1.0, 1.0);
+  for (auto p = m_spotlight.begin (); p != m_spotlight.end (); ++p) {
+    renderer.draw (*p, vp.trans (), &lit, 0, 0, 0);
+  }
+
+  //  Blend two channels at a time. The weights add up to 256.
+  const uint32_t w = (m_spotlight_percent * 256 + 50) / 100, v = 256 - w;
+  const uint32_t crb = (m_spotlight_color & 0xff00ff) * w, cg = (m_spotlight_color & 0x00ff00) * w;
+
+  for (unsigned int y = 0; y < height; ++y) {
+    tl::color_t *pixel = image.scan_line (image.height () - 1 - y);
+    const uint32_t *bits = lit.scanline (y);
+    for (unsigned int x = 0; x < width; x += 32, ++bits) {
+      const uint32_t mask = *bits;
+      if (mask == 0xffffffff) {
+        continue;
+      }
+      const unsigned int n = std::min (32u, width - x);
+      for (unsigned int i = 0; i < n; ++i) {
+        if (! (mask & (1u << i))) {
+          tl::color_t &c = pixel [x + i];
+          c = (c & 0xff000000) | ((((c & 0xff00ff) * v + crb) >> 8) & 0xff00ff) | ((((c & 0x00ff00) * v + cg) >> 8) & 0x00ff00);
+        }
+      }
+    }
+  }
+}
+
 #if defined(HAVE_QT)
 void
 LayoutCanvas::paint_event ()
 {
+#if defined(Q_OS_MACOS) && QT_VERSION >= 0x050600
+  if (m_need_redraw && widget ()->property ("klayoutTrackpadPreview").toBool ()) {
+    //  Render a separate logical-resolution pass including all overlays. Keep
+    //  the normal high-DPI viewport, pointer mapping and pending native redraw.
+    tl::PixelBuffer frame = image_with_options (widget ()->width (), widget ()->height (), 1, 1, 1.0, 1.0, tl::Color (), tl::Color (), tl::Color (), db::DBox ());
+    QPainter painter (widget ());
+    painter.drawImage (QPoint (0, 0), frame.to_image ());
+    return;
+  }
+#endif
+
   //  this is the update image request
   tl::SelfTimer timer_info (tl::verbosity () >= 41, tl::to_string (QObject::tr ("PaintEvent")));
 
@@ -577,6 +726,7 @@ LayoutCanvas::paint_event ()
       }
 
       m_update_image = false;
+      m_spotlight_image.reset (0);
 
     }
 
@@ -596,9 +746,17 @@ LayoutCanvas::paint_event ()
 
       mp_image_fg = new tl::PixelBuffer ();
 
-      if (fg_bitmaps () > 0) {
+      if (fg_bitmaps () > 0 || m_spotlight_percent > 0) {
 
-        tl::PixelBuffer full_image (*mp_image);
+        //  static foreground objects keep their brightness on top of the dimmed layout
+        //  Dim once per image. Markers can change with every motion of the pointer.
+        if (m_spotlight_percent > 0 && (! m_spotlight_image.get () ||
+              m_spotlight_image->width () != mp_image->width () || m_spotlight_image->height () != mp_image->height ())) {
+          m_spotlight_image.reset (new tl::PixelBuffer (*mp_image));
+          apply_spotlight (m_viewport_l, *m_spotlight_image);
+        }
+
+        tl::PixelBuffer full_image (m_spotlight_percent > 0 ? *m_spotlight_image : *mp_image);
         bitmaps_to_image (fg_view_op_vector (), fg_bitmap_vector (), dither_pattern (), line_styles (), 1.0 / resolution (), &full_image, m_viewport_l.width (), m_viewport_l.height (), false, &m_mutex);
 
         //  render the foreground parts ..
@@ -866,6 +1024,7 @@ LayoutCanvas::image_with_options (unsigned int width, unsigned int height, int l
 
   //  paint the layout bitmaps
   rd_canvas.to_image (scaled_view_ops (linewidth), dither_pattern (), line_styles (), 1.0 / resolution, background, foreground, active, this, *vo_canvas.bg_image (), vp.width (), vp.height ());
+  apply_spotlight (vp, *vo_canvas.bg_image ());
 
   //  subsample current image to provide the background for the foreground objects
   vo_canvas.make_background ();
@@ -933,6 +1092,7 @@ LayoutCanvas::screenshot ()
 
   //  paint the layout bitmaps
   to_image (scaled_view_ops (1.0 / resolution ()), dither_pattern (), line_styles (), 1.0 / resolution (), background_color (), foreground_color (), active_color (), this, *vo_canvas.bg_image (), m_viewport_l.width (), m_viewport_l.height ());
+  apply_spotlight (m_viewport_l, *vo_canvas.bg_image ());
 
   //  subsample current image to provide the background for the foreground objects
   vo_canvas.make_background ();

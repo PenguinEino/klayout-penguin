@@ -26,6 +26,7 @@
 #define HDR_edtMainService
 
 #include "layEditable.h"
+#include "layMove.h"
 #include "layPlugin.h"
 #include "layViewObject.h"
 #include "layMarker.h"
@@ -38,6 +39,7 @@
 #include <vector>
 
 namespace lay {
+  class CellViewRef;
   class Dispatcher;
   class FlattenInstOptionsDialog;
 }
@@ -45,6 +47,19 @@ namespace lay {
 namespace edt {
 
 class Service;
+class EditorHooks;
+
+bool wants_selection_boolean_veto (EditorHooks *hook);
+bool veto_selection_boolean (EditorHooks *hook, lay::CellViewRef &cv, unsigned int layer,
+                             const std::vector<db::Shape> &removed, const std::vector<db::Shape> &added);
+
+bool can_defer_paste (EditorHooks *hook, lay::CellViewRef &cv);
+bool wants_paste_preview (EditorHooks *hook);
+void preview_paste (EditorHooks *hook, lay::CellViewRef &cv, const std::vector<unsigned int> &layers, const std::vector<db::Shape> &shapes);
+db::Vector snap_paste (EditorHooks *hook, lay::CellViewRef &cv, const std::vector<unsigned int> &layers, const std::vector<db::Shape> &shapes);
+void end_paste_preview (EditorHooks *hook, lay::CellViewRef &cv);
+bool veto_paste (EditorHooks *hook, lay::CellViewRef &cv, const std::vector<unsigned int> &layers, const std::vector<db::Shape> &shapes);
+std::unique_ptr<lay::DeferredPaste> prepare_shape_paste (lay::LayoutViewBase *view, bool interactive);
 class EditorOptionsPages;
 class EditorOptionsPage;
 class RoundCornerOptionsDialog;

@@ -100,7 +100,7 @@ private:
   QLabel *mp_none;
   lay::MainWindow *mp_mw;
   size_t m_objects, m_current_object;
-  bool m_auto_applied;
+  bool m_applying;
   db::Manager::transaction_id_t m_transaction_id;
   PropertiesTreeModel *mp_tree_model;
   bool m_signals_enabled;
@@ -113,9 +113,12 @@ private:
   bool any_next () const;
   void update_title ();
   void update_controls ();
+  bool apply_changes (bool final);
+  bool finish_changes ();
 
 public slots:
   void properties_edited ();
+  void update_buttons ();
   void next_pressed ();
   void prev_pressed ();
   void cancel_pressed ();

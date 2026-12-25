@@ -28,6 +28,8 @@
 #include "layEditorOptionsPage.h"
 #include "dbEdgeProcessor.h"
 #include "dbPolygonTools.h"
+#include "dbPropertiesRepository.h"
+#include "dbEditGuard.h"
 
 #if defined(HAVE_QT)
 #  include "layTipDialog.h"
@@ -336,6 +338,61 @@ ShapeEditService::interpolate (const db::DPoint &m, const db::DPoint &o, const d
   return std::make_pair (c_set, c);
 }
 
+double
+ShapeEditService::keeps_points (const std::vector<db::DPoint> &points, double *apart, size_t least)
+{
+  if (points.size () < least || connect_ac () != lay::AC_Ortho || combine_mode () != CM_Add || m_editor_hooks.empty () ||
+      ! manager () || ! db::EditGuard::attached (manager ())) {
+    return -1.0;
+  }
+  std::vector<db::Point> placed;
+  for (auto p = points.begin (); p + 1 != points.end (); ++p) {
+    placed.push_back (trans () * *p);
+  }
+  db::Shapes tmp (true);
+  const db::DVector answer = constrain (m_editor_hooks, "placed", points.back (), edit_grid (),
+                                        tmp.insert (db::Path (placed.begin (), placed.end (), 0)), trans ().inverted ());
+  if (apart) {
+    *apart = answer.y ();
+  }
+  return answer.x () > 0.0 ? answer.x () : -1.0;
+}
+
+bool
+ShapeEditService::add_corner (std::vector<db::DPoint> &points, double tolerance)
+{
+  const db::DPoint last = points.end () [-2];
+  db::DPoint &p = points.back ();
+
+  db::DVector before;
+  for (auto q = points.end () - 2; q != points.begin () && before.length () < 1e-6; ) {
+    before = last - *--q;
+  }
+
+  const double dx = fabs (p.x () - last.x ()), dy = fabs (p.y () - last.y ());
+  const bool first = before.length () < 1e-6;  //  All clicks are at the same place, so there is no edge to turn from
+  if (first && tolerance <= 0.0) {
+    return false;
+  }
+  if (first || std::min (dx, dy) <= std::max (1e-6, std::min (tolerance, std::max (dx, dy) / 5.0))) {
+    //  Straight but for the hand
+    if (dx < dy) {
+      p.set_x (last.x ());
+    } else {
+      p.set_y (last.y ());
+    }
+    if (tolerance > 0.0 && db::sprod (p - last, before) < -1e-9) {
+      p = last;  //  It would only fold back over the last edge
+    }
+    return false;
+  }
+
+  //  Turn at the placed point, then go along the edge before it
+  const db::DPoint corner = fabs (before.x ()) >= fabs (before.y ()) ? db::DPoint (last.x (), p.y ()) : db::DPoint (p.x (), last.y ());
+  points.insert (points.end () - 1, corner);
+  return true;
+}
+
 void 
 ShapeEditService::do_mouse_move_inactive (const db::DPoint &p)
 {
@@ -346,68 +403,255 @@ ShapeEditService::do_mouse_move_inactive (const db::DPoint &p)
   view ()->message (pos);
 }
 
-void 
+//  Property names can have more than one value. Consume each exact pair
+//  once rather than picking an arbitrary value for a name.
+static db::properties_id_type
+common_properties (db::properties_id_type a, db::properties_id_type b)
+{
+  const auto &left = db::properties (a);
+  const auto &right = db::properties (b);
+  db::PropertiesSet::map_type remaining (right.begin (), right.end ());
+  db::PropertiesSet common;
+  for (auto p = left.begin (); p != left.end (); ++p) {
+    auto range = remaining.equal_range (p->first);
+    for (auto q = range.first; q != range.second; ++q) {
+      if (p->second == q->second) {
+        common.insert_by_id (p->first, p->second);
+        remaining.erase (q);
+        break;
+      }
+    }
+  }
+  return db::properties_id (common);
+}
+
+//  A merge can leave point-touching contours separate. Property ownership
+//  follows the original area, not the input bounding box or a shared vertex.
+db::properties_id_type
+merged_properties (db::EdgeProcessor &ep, const db::Polygon &output, const std::vector<db::Shape> &sources)
+{
+  bool found = false;
+  db::properties_id_type id = 0;
+  std::vector<db::Polygon> result (1, output), source (1);
+  for (auto s = sources.begin (); s != sources.end (); ++s) {
+    if (! s->bbox ().overlaps (output.box ()) || (found && s->prop_id () == id)) {
+      continue;
+    }
+    s->polygon (source.front ());
+    std::vector<db::Polygon> common;
+    ep.boolean (source, result, common, db::BooleanOp::And);
+    if (! common.empty ()) {
+      id = found ? common_properties (id, s->prop_id ()) : s->prop_id ();
+      if (! id) {
+        return 0;
+      }
+      found = true;
+    }
+  }
+  return id;
+}
+
+template <class Insert>
+bool
+ShapeEditService::veto_shapes (const std::vector<db::Shape> &removed, const Insert &insert)
+{
+  if (m_editor_hooks.empty () || ! manager () || ! manager ()->is_enabled () ||
+      manager ()->transacting () || manager ()->replaying () || ! db::EditGuard::attached (manager ())) {
+    return false;
+  }
+
+  try {
+    auto h = m_editor_hooks.begin ();
+    while (h != m_editor_hooks.end () && ! wants_shape_veto (h.operator-> ())) {
+      ++h;
+    }
+    if (h == m_editor_hooks.end ()) {
+      return false;
+    }
+
+    db::Shapes scratch (true);
+    insert (scratch);
+    std::vector<db::Shape> added;
+    for (auto s = scratch.begin (db::ShapeIterator::All); ! s.at_end (); ++s) {
+      added.push_back (*s);
+    }
+
+    lay::CellViewRef cv (view ()->cellview_ref (cv_index ()));
+    for (; h != m_editor_hooks.end (); ++h) {
+      tl::shared_ptr<EditorHooks> hook (h.operator-> ());
+      if (request_shape_veto (hook.operator-> (), cv, layer (), removed, added)) {
+        return true;
+      }
+    }
+  } catch (tl::CancelException &) {
+    return false;
+  } catch (tl::Exception &ex) {
+    tl::error << ex.msg ();
+  } catch (std::exception &ex) {
+    tl::error << ex.what ();
+  }
+  return false;
+}
+
+bool
+ShapeEditService::finish_shape (bool delivered)
+{
+  if (delivered) {
+    commit_recent ();
+  }
+  //  After a rejection the hooks are opened again by the next input. Until
+  //  then they can show the reason without a preview replacing it.
+  close_editor_hooks (delivered);
+  if (! delivered) {
+    keep_editing ();
+  }
+  return delivered;
+}
+
+void
+ShapeEditService::do_resume_edit ()
+{
+  //  A layer change can have opened them already.
+  if (m_editor_hooks.empty () && ! view ()->current_layer ().is_null ()) {
+    open_editor_hooks ();
+  }
+}
+
+bool
+ShapeEditService::commit_shapes (db::Transaction &transaction)
+{
+  if (! manager () || ! manager ()->transacting () || transaction.is_empty ()) {
+    return true;
+  }
+  transaction.close ();
+  return manager ()->transaction_id_for_undo () == transaction.id ();
+}
+
+//  Preview and commit consume the same ordered, property-bearing replacement.
+//  The consumer must finish before the local output vectors expire.
+template <class Consumer>
+static bool
+combine_shape (const db::Shapes &background, const db::Polygon &poly, combine_mode_type mode, Consumer consume)
+{
+  std::vector<db::Shape> shapes;
+  std::vector<db::Polygon> result;
+  std::vector<db::properties_id_type> properties;
+
+  std::vector<db::Polygon> input;
+  input.push_back (poly);
+
+  std::vector<db::Polygon> input_left;
+  if (mode == CM_Diff) {
+    input_left = input;
+  }
+
+  db::EdgeProcessor ep;
+  bool any = false;
+
+  db::ShapeIterator s = background.begin_touching (poly.box (), db::ShapeIterator::Polygons | db::ShapeIterator::Paths | db::ShapeIterator::Boxes);
+  while (! s.at_end ()) {
+
+    std::vector<db::Polygon> subject;
+    subject.push_back (db::Polygon ());
+    s->polygon (subject.back ());
+
+    if (db::interact_pp (poly, subject.back ())) {
+
+      any = true;
+
+      if (mode == CM_Merge) {
+        ep.boolean (subject, input, result, db::BooleanOp::Or);
+        input = result;
+        input_left.clear ();
+        input_left.swap (result);
+      } else if (mode == CM_Erase) {
+        ep.boolean (subject, input, result, db::BooleanOp::ANotB);
+      } else if (mode == CM_Mask) {
+        ep.boolean (subject, input, result, db::BooleanOp::And);
+      } else if (mode == CM_Diff) {
+        ep.boolean (subject, input, result, db::BooleanOp::ANotB);
+        std::vector<db::Polygon> l;
+        ep.boolean (input_left, subject, l, db::BooleanOp::ANotB);
+        l.swap (input_left);
+      }
+
+      //  Erase, mask and the subject side of difference append pieces
+      //  from exactly this original shape.
+      if (mode != CM_Merge) {
+        properties.resize (result.size (), s->prop_id ());
+      }
+      shapes.push_back (*s);
+
+    }
+
+    ++s;
+
+  }
+
+  //  An isolated Diff already emits the entire input through input_left.
+  if (! any && mode == CM_Merge) {
+    result = input;
+    properties.resize (result.size (), 0);
+  }
+
+  if (mode == CM_Merge && any) {
+    result.swap (input_left);
+    for (auto p = result.begin (); p != result.end (); ++p) {
+      properties.push_back (merged_properties (ep, *p, shapes));
+    }
+  }
+
+  tl_assert (properties.size () == result.size ());
+  //  Use the same output for preflight and insertion, including property IDs.
+  auto add_results = [&] (db::Shapes &out) {
+    for (size_t i = 0; i < result.size (); ++i) {
+      if (properties[i]) {
+        out.insert (db::PolygonWithProperties (result[i], properties[i]));
+      } else {
+        out.insert (result[i]);
+      }
+    }
+    //  Input-only difference pieces have no background properties.
+    for (std::vector<db::Polygon>::const_iterator p = input_left.begin (); p != input_left.end (); ++p) {
+      out.insert (*p);
+    }
+  };
+  return consume (shapes, add_results);
+}
+
+std::vector<db::Shape>
+preview_boolean (const db::Shapes &background, const db::Polygon &poly, const std::string &mode, db::Shapes &scratch)
+{
+  combine_mode_type op = CM_Add;
+  CMConverter ().from_string (mode, op);
+  if (op == CM_Add || scratch.layout () || ! scratch.empty () || &background == &scratch) {
+    throw tl::Exception ("Expected a Boolean operation and empty detached scratch shapes");
+  }
+  std::vector<db::Shape> removed;
+  combine_shape (background, poly, op, [&] (const auto &sources, const auto &insert) {
+    removed = sources;
+    insert (scratch);
+    return true;
+  });
+  return removed;
+}
+
+bool
 ShapeEditService::deliver_shape (const db::Polygon &poly)
 {
   if (m_combine_mode == CM_Add) {
 
+    if (veto_shapes ({}, [&] (db::Shapes &out) { out.insert (poly); })) {
+      return false;
+    }
     db::Transaction transaction (manager (), tl::to_string (tr ("Create polygon")));
     cell ().shapes (layer ()).insert (poly);
+    return commit_shapes (transaction);
+  }
 
-  } else {
-
-    std::vector<db::Shape> shapes;
-    std::vector<db::Polygon> result;
-
-    std::vector<db::Polygon> input;
-    input.push_back (poly);
-
-    std::vector<db::Polygon> input_left;
-    if (m_combine_mode == CM_Diff) {
-      input_left = input;
-    }
-
-    db::EdgeProcessor ep;
-    bool any = false;
-
-    db::ShapeIterator s = cell ().shapes (layer ()).begin_touching (poly.box (), db::ShapeIterator::Polygons | db::ShapeIterator::Paths | db::ShapeIterator::Boxes);
-    while (! s.at_end ()) {
-
-      std::vector<db::Polygon> subject;
-      subject.push_back (db::Polygon ());
-      s->polygon (subject.back ());
-
-      if (db::interact_pp (poly, subject.back ())) {
-
-        any = true;
-
-        if (m_combine_mode == CM_Merge) {
-          ep.boolean (subject, input, result, db::BooleanOp::Or);
-          input = result;
-          input_left.clear ();
-          input_left.swap (result);
-        } else if (m_combine_mode == CM_Erase) {
-          ep.boolean (subject, input, result, db::BooleanOp::ANotB);
-        } else if (m_combine_mode == CM_Mask) {
-          ep.boolean (subject, input, result, db::BooleanOp::And);
-        } else if (m_combine_mode == CM_Diff) {
-          ep.boolean (subject, input, result, db::BooleanOp::ANotB);
-          std::vector<db::Polygon> l;
-          ep.boolean (input_left, subject, l, db::BooleanOp::ANotB);
-          l.swap (input_left);
-        }
-
-        shapes.push_back (*s);
-
-      } 
-
-      ++s;
-
-    }
-
-    //  If nothing was found, simply pass the input to the result
-    if (! any && (m_combine_mode == CM_Merge || m_combine_mode == CM_Diff)) {
-      result = input;
+  return combine_shape (cell ().shapes (layer ()), poly, m_combine_mode, [&] (const auto &shapes, const auto &add_results) {
+    if (veto_shapes (shapes, add_results)) {
+      return false;
     }
 
     db::Transaction transaction (manager (), tl::to_string (tr ("Combine shape with background")));
@@ -417,36 +661,38 @@ ShapeEditService::deliver_shape (const db::Polygon &poly)
       cell ().shapes (layer ()).erase_shape (*s);
     }
 
-    //  Add new shapes
-    for (std::vector<db::Polygon>::const_iterator p = result.begin (); p != result.end (); ++p) {
-      cell ().shapes (layer ()).insert (*p);
-    }
-    for (std::vector<db::Polygon>::const_iterator p = input_left.begin (); p != input_left.end (); ++p) {
-      cell ().shapes (layer ()).insert (*p);
-    }
-
-  }
+    add_results (cell ().shapes (layer ()));
+    return commit_shapes (transaction);
+  });
 }
 
-void 
+bool
 ShapeEditService::deliver_shape (const db::Path &path)
 {
   if (m_combine_mode == CM_Add) {
+    if (veto_shapes ({}, [&] (db::Shapes &out) { out.insert (path); })) {
+      return false;
+    }
     db::Transaction transaction (manager (), tl::to_string (tr ("Create path")));
     cell ().shapes (layer ()).insert (path);
+    return commit_shapes (transaction);
   } else {
-    deliver_shape (path.polygon ());
+    return deliver_shape (path.polygon ());
   }
 }
 
-void 
+bool
 ShapeEditService::deliver_shape (const db::Box &box)
 {
   if (m_combine_mode == CM_Add) {
+    if (veto_shapes ({}, [&] (db::Shapes &out) { out.insert (box); })) {
+      return false;
+    }
     db::Transaction transaction (manager (), tl::to_string (tr ("Create box")));
     cell ().shapes (layer ()).insert (box);
+    return commit_shapes (transaction);
   } else {
-    deliver_shape (db::Polygon (box));
+    return deliver_shape (db::Polygon (box));
   }
 }
 
@@ -483,6 +729,42 @@ ShapeEditService::close_editor_hooks (bool with_commit)
 
   m_editor_hooks.clear ();
 }
+
+template <class Shape>
+db::DPoint
+ShapeEditService::constrain_shape (const char *tool, const db::DPoint &target, const Shape &shape)
+{
+  if (combine_mode () == CM_Add && ! m_editor_hooks.empty () && db::EditGuard::attached (manager ())) {
+    db::Shapes tmp (true);
+    db::DVector delta = constrain (m_editor_hooks, tool, target, edit_grid (), tmp.insert (shape), trans ().inverted ());
+    if (delta != db::DVector ()) {
+      db::DPoint corrected = snap (target + delta);
+      if (corrected.equal (target + delta)) {
+        return corrected;
+      }
+    }
+  }
+  return target;
+}
+
+template db::DPoint ShapeEditService::constrain_shape<db::Box> (const char *, const db::DPoint &, const db::Box &);
+template db::DPoint ShapeEditService::constrain_shape<db::Path> (const char *, const db::DPoint &, const db::Path &);
+template db::DPoint ShapeEditService::constrain_shape<db::Polygon> (const char *, const db::DPoint &, const db::Polygon &);
+
+template <class Shape>
+bool
+ShapeEditService::veto_point (const char *tool, const Shape &shape)
+{
+  if (combine_mode () != CM_Add || m_editor_hooks.empty () || ! manager () || manager ()->transacting () ||
+      ! db::EditGuard::attached (manager ())) {
+    return false;
+  }
+  db::Shapes tmp (true);
+  return request_point_veto (m_editor_hooks, tool, tmp.insert (shape), trans ().inverted ());
+}
+
+template bool ShapeEditService::veto_point<db::Box> (const char *, const db::Box &);
+template bool ShapeEditService::veto_point<db::Path> (const char *, const db::Path &);
 
 template <class Shape>
 void

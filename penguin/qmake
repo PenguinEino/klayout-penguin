@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stands in for qmake in build.sh. Going through all of KLayout takes most of a build, but Penguin
+# builds only $PENGUIN_TARGETS. This makes the makefiles of these, side by side.
+set -euo pipefail
+if [[ ${1:-} != */src/klayout.pro ]]; then exec "$PENGUIN_QMAKE" "$@"; fi
+source=$(dirname "$1") running=()
+shift
+for target in $PENGUIN_TARGETS; do
+  mkdir -p "$target/$target"
+  (cd "$target/$target" && "$PENGUIN_QMAKE" "$source/$target/$target/$target.pro" "$@") &
+  running+=($!)
+done
+for process in "${running[@]}"; do wait "$process"; done

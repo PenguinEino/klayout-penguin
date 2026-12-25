@@ -230,18 +230,7 @@ public:
     }
 
     //  Clean up expired entries afterwards (the call may have expired them)
-    receivers_iterator w = m_receivers.begin ();
-    for (receivers_iterator r = m_receivers.begin (); r != m_receivers.end (); ++r) {
-      if (r->first.get ()) {
-        if (w != r) {
-          *w = *r;
-        }
-        ++w;
-      }
-    }
-    if (w != m_receivers.end ()) {
-      m_receivers.erase (w, m_receivers.end ());
-    }
+    remove_expired ();
   }
 
   void clear ()
@@ -265,11 +254,8 @@ public:
   void add (T *obj, void (T::*m) (_TMPLARGLIST))
   {
     event_function<T, _TMPLARGLISTP> f (m);
-    for (receivers_iterator r = m_receivers.begin (); r != m_receivers.end (); ++r) {
-      if (r->first.get () == obj && r->second->equals (f)) {
-        //  this receiver is already registered
-        return;
-      }
+    if (already_registered (obj, f)) {
+      return;
     }
     m_receivers.push_back (typename receivers::value_type ());
     m_receivers.back ().first.reset (obj, true /*is an event*/);
@@ -293,11 +279,8 @@ public:
   void add (T *obj, void (T::*m) (_JOIN(D, _TMPLARGLIST)), D d)
   {
     event_function_with_data<T, D, _TMPLARGLISTP> f (m, d);
-    for (receivers_iterator r = m_receivers.begin (); r != m_receivers.end (); ++r) {
-      if (r->first.get () == obj && r->second->equals (f)) {
-        //  this receiver is already registered
-        return;
-      }
+    if (already_registered (obj, f)) {
+      return;
     }
     m_receivers.push_back (typename receivers::value_type ());
     m_receivers.back ().first.reset (obj, true /*is an event*/);
@@ -321,11 +304,8 @@ public:
   void add (T *obj, void (T::*m) (int, void **))
   {
     generic_event_function<T, _TMPLARGLISTP> f (m);
-    for (receivers_iterator r = m_receivers.begin (); r != m_receivers.end (); ++r) {
-      if (r->first.get () == obj && r->second->equals (f)) {
-        //  this receiver is already registered
-        return;
-      }
+    if (already_registered (obj, f)) {
+      return;
     }
     m_receivers.push_back (typename receivers::value_type ());
     m_receivers.back ().first.reset (obj, true /*is an event*/);
@@ -349,11 +329,8 @@ public:
   void add (T *obj, void (T::*m) (D, int, void **), D d)
   {
     generic_event_function_with_data<T, _JOIN(D, _TMPLARGLIST)> f (m, d);
-    for (receivers_iterator r = m_receivers.begin (); r != m_receivers.end (); ++r) {
-      if (r->first.get () == obj && r->second->equals (f)) {
-        //  this receiver is already registered
-        return;
-      }
+    if (already_registered (obj, f)) {
+      return;
     }
     m_receivers.push_back (typename receivers::value_type ());
     m_receivers.back ().first.reset (obj, true /*is an event*/);
@@ -374,6 +351,42 @@ public:
   }
 
 private:
+  bool already_registered (const tl::Object *obj, const func &f)
+  {
+    //  Redraw and view switching detach and re-register callbacks even when
+    //  the observed layout never changes. Don't wait for a future emission
+    //  to reclaim those slots. Use the existing duplicate scan to spot them.
+    bool expired = false;
+    for (receivers_iterator r = m_receivers.begin (); r != m_receivers.end (); ++r) {
+      const tl::Object *receiver = r->first.get ();
+      if (! receiver) {
+        expired = true;
+      } else if (receiver == obj && r->second->equals (f)) {
+        return true;
+      }
+    }
+    if (expired) {
+      remove_expired ();
+    }
+    return false;
+  }
+
+  void remove_expired ()
+  {
+    receivers_iterator w = m_receivers.begin ();
+    for (receivers_iterator r = m_receivers.begin (); r != m_receivers.end (); ++r) {
+      if (r->first.get ()) {
+        if (w != r) {
+          *w = *r;
+        }
+        ++w;
+      }
+    }
+    if (w != m_receivers.end ()) {
+      m_receivers.erase (w, m_receivers.end ());
+    }
+  }
+
   struct emission_frame
   {
     emission_frame (emission_frame **top)

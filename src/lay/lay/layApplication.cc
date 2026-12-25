@@ -97,11 +97,20 @@ namespace lay
 static void close_transaction ()
 {
   //  if any transaction is pending (this may happen when an operation threw an exception)
-  //  close transactions.
+  //  roll it back. Committing would publish a partial result as an undoable step.
   //  NOTE: don't do this in breakpoint mode as we do not want to interfere with things happening outside
   if (lay::MainWindow::instance () && lay::MainWindow::instance ()->manager ().transacting () &&
       !(lay::MacroEditorDialog::instance () && lay::MacroEditorDialog::instance ()->in_breakpoint ())) {
-    lay::MainWindow::instance ()->manager ().commit ();
+    //  An exception must not escape from the exception handler
+    try {
+      lay::MainWindow::instance ()->rollback_transaction ();
+    } catch (tl::Exception &ex) {
+      tl::warn << tl::to_string (QObject::tr ("Rolling back the pending transaction failed: ")) << ex.msg ();
+    } catch (std::exception &ex) {
+      tl::warn << tl::to_string (QObject::tr ("Rolling back the pending transaction failed: ")) << ex.what ();
+    } catch (...) {
+      tl::warn << tl::to_string (QObject::tr ("Rolling back the pending transaction failed"));
+    }
   }
 }
 
@@ -1565,6 +1574,13 @@ GuiApplication::notify (QObject *receiver, QEvent *e)
         return true;
       }
     }
+  }
+
+  if (e->type () == QEvent::ShortcutOverride && mp_mw) {
+    //  This event comes before Qt looks for a menu item with the key. The timer of the
+    //  menu is up to 200 ms late: Paste right after the first Copy, or Undo right after
+    //  the first edit, would find its item disabled and be lost.
+    mp_mw->update_action_states ();
   }
 
   if (dynamic_cast<QPaintEvent *> (e)) {

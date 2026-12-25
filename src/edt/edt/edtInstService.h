@@ -55,6 +55,7 @@ public:
   virtual void do_mouse_transform (const db::DPoint &p, db::DFTrans trans);
   virtual void do_finish_edit (bool accept);
   virtual void do_cancel_edit ();
+  virtual void do_resume_edit ();
   virtual bool do_activated ();
 #if defined(HAVE_QT)
   virtual bool drag_enter_event (const db::DPoint &p, const lay::DragDropDataBase *data);
@@ -96,6 +97,8 @@ private:
   tl::weak_collection<edt::EditorHooks> m_editor_hooks;
 
   void update_marker ();
+  void constrain_position ();
+  bool settle_parameters (const db::DPoint &p);
   bool get_inst (db::CellInstArray &inst);
   std::pair<bool, db::cell_index_type> make_cell (const lay::CellView &cv);
   tl::Variant get_default_layer_for_pcell ();

@@ -31,6 +31,8 @@
 #include "dbText.h"
 #include "dbShape.h"
 #include "dbCell.h"
+#include "edtService.h"
+#include "layProperties.h"
 
 #include <vector>
 
@@ -38,6 +40,19 @@ class QLineEdit;
 
 namespace edt
 {
+
+class ObjectPropertiesSelection : public lay::PropertiesPageSelection
+{
+public:
+  explicit ObjectPropertiesSelection (edt::Service *service);
+  std::function<bool ()> save_selection () override;
+  std::function<bool ()> save_selection (bool prefer_original);
+
+protected:
+  void recompute_selection_ptrs (const std::vector<lay::ObjectInstPath> &new_sel);
+  edt::Service *mp_service;
+  std::vector<EditableSelectionIterator::pointer> m_selection_ptrs;
+};
 
 // -------------------------------------------------------------------------
 //  ChangeApplicator definition and implementation
@@ -385,6 +400,11 @@ public:
 
   bool supports_relative_mode () const { return false; }
   db::Instance do_apply_inst (db::Cell &cell, const db::Instance &instance, double dbu, bool relative) const;
+
+  /**
+   *  @brief Throws an exception if the instance can't take the change as it was entered
+   */
+  void check_inst (const db::Cell &cell, const db::Instance &instance) const;
 
 private:
   db::pcell_id_type m_pcell_id;

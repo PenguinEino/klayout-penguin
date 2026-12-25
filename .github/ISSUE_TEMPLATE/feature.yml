@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: 機能追加
+description: 実現したい設計操作と、合法な操作・拒否時の振る舞いを提案する
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 設計者が実現したいこと
+      description: 現在の制限、対象の回路・階層・PDK、GOALの関連節または追加改善の理由
+    validations:
+      required: true
+  - type: textarea
+    id: interaction
+    attributes:
+      label: 操作と画面の応答
+      description: 開始条件、入力、途中の表示、確定・中止、失敗後の再試行
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 受け入れ条件
+      description: 合法例と拒否例、Undo・Redo、再読込、正式検証、性能など、該当する条件
+    validations:
+      required: true

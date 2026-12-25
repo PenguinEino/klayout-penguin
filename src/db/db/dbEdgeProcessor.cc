@@ -2403,6 +2403,14 @@ EdgeProcessor::redo_or_process (const std::vector<std::pair<db::EdgeSink *, db::
       mp_work_edges->erase (mp_work_edges->begin () + nw, mp_work_edges->begin () + n_work);
     }
 
+    //  Horizontal edges are dropped above. Without any other edge there is no
+    //  first edge to start the production with.
+    if (mp_work_edges->empty ()) {
+      gs.start ();
+      gs.flush ();
+      return;
+    }
+
 #ifdef DEBUG_EDGE_PROCESSOR
     printf ("Output edges:\n");
     for (std::vector <WorkEdge>::iterator c1 = mp_work_edges->begin (); c1 != mp_work_edges->end (); ++c1) {

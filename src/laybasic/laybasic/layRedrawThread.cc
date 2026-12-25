@@ -396,6 +396,12 @@ RedrawThread::done ()
 void
 RedrawThread::finished ()
 {
+  //  A worker which wakes up late reports the end once more after the drawing was
+  //  stopped. The image is not complete then and the next drawing may be on its way.
+  if (! is_running ()) {
+    return;
+  }
+
   m_stored_region = m_valid_region = m_vp_trans.inverted () * db::DBox (db::DPoint (0, 0), db::DPoint (m_width, m_height));
   m_stored_fp = m_vp_trans.fp_trans ();
 

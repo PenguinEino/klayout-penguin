@@ -344,6 +344,9 @@ public:
    */
   virtual void cut ();
 
+  // Like copy_view_objects, but keep the clipboard and selection on veto.
+  bool try_cut_objects ();
+
   /**
    *  @brief Adds a notification
    */
@@ -1921,6 +1924,23 @@ public:
   void auto_create_new_layers (bool f);
 
   /**
+   *  @brief Blends all other layers towards the background
+   *
+   *  This is a display state only. Neither the layer properties, the configuration
+   *  nor the undo history change. The state is kept in the canvas, because an additional
+   *  member of this class would break the libraries which are not rebuilt.
+   *
+   *  @param layers The layer/datatype pairs which keep their brightness
+   *  @param percent The strength. 0 removes the effect and 100 hides the other layers.
+   */
+  void set_layer_focus (const std::set<std::pair<int, int> > &layers, unsigned int percent);
+
+  /**
+   *  @brief Gets the strength given to set_layer_focus or 0 if there is no focus
+   */
+  unsigned int layer_focus () const;
+
+  /**
    *  @brief Gets the canvas object (where the layout is drawn and view objects are placed)
    */
   lay::LayoutCanvas *canvas ()
@@ -2966,6 +2986,14 @@ public:
    *  @brief Called when the current layer changed
    */
   void current_layer_changed_slot (const lay::LayerPropertiesConstIterator &iter);
+
+  /**
+   *  @brief Selects the layer used last which still exists
+   *
+   *  Undo and redo clear the current layer, or take away the layer itself.
+   *  Drawing shall go on without picking a layer again.
+   */
+  void restore_current_layer ();
 
   /**
    *  @brief Called when the layer selection changed

@@ -130,6 +130,7 @@ copy_bitmap (const lay::Bitmap *from, lay::Bitmap *to, int dx, int dy)
 RedrawThreadWorker::RedrawThreadWorker (RedrawThread *redraw_thread)
   : mp_redraw_thread (redraw_thread)
 {
+  m_ready = false;
   mp_layout = 0;
   mp_cell_var_cache = 0;
   m_cache_hits = 0;
@@ -187,6 +188,16 @@ RedrawThreadWorker::perform_task (tl::Task *task)
   RedrawThreadTask *redraw_thread_task = dynamic_cast <RedrawThreadTask *> (task);
   if (! redraw_thread_task) {
     return;
+  }
+
+  //  A drawing schedules its tasks before it starts. A worker which is still waking up
+  //  from the drawing before may take one of them at that point. It must not draw until
+  //  "setup" has provided the planes. The start always follows, so this wait is short.
+  {
+    tl::MutexLocker locker (&m_ready_lock);
+    while (! m_ready) {
+      m_ready_condition.wait (&m_ready_lock);
+    }
   }
 
   m_cell_cache.clear ();
@@ -641,6 +652,11 @@ RedrawThreadWorker::perform_task (tl::Task *task)
 void 
 RedrawThreadWorker::finish ()
 {
+  {
+    tl::MutexLocker locker (&m_ready_lock);
+    m_ready = false;
+  }
+
   //  release all cellview references here.
   m_cellviews.clear ();
 
@@ -736,6 +752,11 @@ RedrawThreadWorker::setup (LayoutViewBase *view, RedrawThreadCanvas *canvas, con
   m_nlayers = mp_redraw_thread->num_layers (); 
 
   m_box_variants = view->cv_transform_variants_with_empty ();
+
+  //  from now on, tasks can be performed
+  tl::MutexLocker locker (&m_ready_lock);
+  m_ready = true;
+  m_ready_condition.wakeAll ();
 }
 
 void

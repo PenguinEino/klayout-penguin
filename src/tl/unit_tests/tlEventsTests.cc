@@ -425,3 +425,28 @@ TEST(6)
   EXPECT_EQ (d.calls, 0);
 }
 
+
+//  Canvas redraws and tab switches detach and re-register listeners while
+//  many of their observed events do not fire for the entire session.
+TEST(reattach_without_emission)
+{
+  struct Listener : public tl::Object
+  {
+    using tl::Object::detach_from_all_events;
+    void receives (std::shared_ptr<int> n) { ++*n; }
+  } listener;
+
+  tl::Event event;
+  std::shared_ptr<int> calls (new int (0));
+  for (int i = 0; i < 1000; ++i) {
+    listener.detach_from_all_events ();
+    event.add (&listener, &Listener::receives, calls);
+    event.add (&listener, &Listener::receives, calls);
+    EXPECT_EQ (calls.use_count (), 2);
+  }
+
+  event ();
+  EXPECT_EQ (*calls, 1);
+  event.remove (&listener, &Listener::receives, calls);
+  EXPECT_EQ (calls.use_count (), 1);
+}

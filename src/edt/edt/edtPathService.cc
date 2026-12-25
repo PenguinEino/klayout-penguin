@@ -25,9 +25,15 @@
 #include "edtDialogs.h"
 #include "edtPropertiesPages.h"
 
+#include "dbEditGuard.h"
+#include "dbLibrary.h"
+#include "dbRecursiveShapeIterator.h"
 #include "layLayoutViewBase.h"
 #include "layEditorOptionsPage.h"
 #include "layFinder.h"
+#include "layMarker.h"
+
+#include <limits>
 
 namespace edt
 {
@@ -37,7 +43,7 @@ namespace edt
 
 PathService::PathService (db::Manager *manager, lay::LayoutViewBase *view)
   : ShapeEditService (manager, view, db::ShapeIterator::Paths), 
-    m_width (0.1), m_bgnext (0.0), m_endext (0.0), m_type (Flush), m_needs_update (true)
+    m_configured_width (0.1), m_width (m_configured_width), m_min_width (0.0), m_bgnext (0.0), m_endext (0.0), m_type (Flush), m_needs_update (true), m_keeps (-1.0), m_corner (false), m_placing_via (false), m_via_dir (0)
 {
   //  .. nothing yet ..
 }
@@ -67,15 +73,30 @@ PathService::do_begin_edit (const db::DPoint &p)
   get_edit_layer ();
 
   m_previous_segments.clear ();
+  m_routed_clicks.clear ();
+  m_redo.clear ();
 
   db::DPoint pp = snap2 (p);
-  m_last = pp;
+  m_keeps = -1.0;
 
   m_points.clear ();
   m_points.push_back (pp);
   m_points.push_back (pp);
 
   open_editor_hooks ();
+
+  // via_initial also begins an edit, inside the via's transaction.
+  update_width ();
+  if (can_constrain_first () && ! manager ()->transacting ()) {
+    pp = constrain_shape ("path-start", pp, get_path ());
+  }
+  m_points.front () = m_points.back () = m_start = m_last = m_target = pp;
+
+  if (veto_point ("path-start", get_path ())) {
+    close_editor_hooks (false);
+    reject_click ();
+    return;
+  }
 
   set_edit_marker (new lay::Marker (view (), cv_index ()));
   update_marker ();
@@ -90,6 +111,19 @@ PathService::do_activated ()
 void 
 PathService::set_last_point (const db::DPoint &p)
 {
+  m_target = snap2 (p);
+  std::vector<db::DPoint> placed = m_points;
+  if (placed.size () >= 2) {
+    placed.end () [-2] = m_last;
+  }
+  placed.back () = m_target;
+  m_keeps = keeps_points (placed);
+  if (m_keeps >= 0.0) {
+    //  constrain_path adds the corner, if there is one
+    m_points.swap (placed);
+    return;
+  }
+
   m_points.back () = snap2 (p, m_last);
 
   //  for manhattan polygons allow some movement of the projected edge
@@ -126,17 +160,221 @@ PathService::do_mouse_move (const db::DPoint &p)
     set_last_point (p);
   }
 
-  update_marker ();
+  preview_path ();
+}
+
+bool
+PathService::can_constrain_first ()
+{
+  return m_points.size () == 2 && m_previous_segments.empty () && combine_mode () == CM_Add &&
+         ! editor_hooks ().empty () && manager () && db::EditGuard::attached (manager ());
+}
+
+void
+PathService::update_width ()
+{
+  // The via fixes the start point, but each side has its own width.
+  // Re-query the active layer without changing the user's setting.
+  m_width = m_configured_width;
+  m_min_width = 0.0;
+  if (m_points.empty () || combine_mode () != CM_Add ||
+      editor_hooks ().empty () || ! manager () || manager ()->transacting () || ! db::EditGuard::attached (manager ())) {
+    return;
+  }
+  db::Shapes scratch (true);
+  db::DVector floor = edt::constrain (editor_hooks (), "path-width", m_points.front (), edit_grid (),
+                                    scratch.insert (get_path (true)), trans ().inverted ());
+  m_min_width = floor.x ();
+  if (floor.y () == 0.0 && floor.x () > m_width && floor.x () * trans ().mag () < std::numeric_limits<db::Coord>::max ()) {
+    m_width = floor.x ();
+  }
+}
+
+void
+PathService::inherit_width (double width)
+{
+  //  KLayout recalls the last width used on the new layer. A path under
+  //  check keeps its own setting, raised to the minimum of that layer.
+  update_width ();
+  if (m_min_width > 0.0 && ! db::coord_traits<double>::equal (width, m_configured_width)) {
+    dispatcher ()->config_set (cfg_edit_path_width, tl::to_string (width));
+    //  avoids update_via() before the first point of the new segment is there
+    m_needs_update = false;
+    dispatcher ()->config_end ();
+    update_width ();
+  }
+}
+
+void
+PathService::config_recent_for_layer (const db::LayerProperties &lp, int cv_index)
+{
+  const double width = m_configured_width;
+  ShapeEditService::config_recent_for_layer (lp, cv_index);
+
+  //  A script can ask for one width on all layers. Only the other settings are
+  //  recalled then.
+  std::string keep;
+  if (view ()->config_get (cfg_edit_path_keep_width, keep) && keep == "true" && ! db::coord_traits<double>::equal (width, m_configured_width)) {
+    dispatcher ()->config_set (cfg_edit_path_width, tl::to_string (width));
+    dispatcher ()->config_end ();
+  }
+}
+
+bool
+PathService::route_path ()
+{
+  if (m_points.size () < 2 || combine_mode () != CM_Add || editor_hooks ().empty () ||
+      ! manager () || manager ()->transacting () || ! db::EditGuard::attached (manager ())) {
+    return false;
+  }
+
+  //  Start from the clicked point, not from its orthogonal interpolation
+  std::vector<db::DPoint> points = m_points;
+  points.end () [-2] = m_last;
+  points.back () = m_target;
+  m_points.swap (points);
+  const db::Path path = request_path_route (editor_hooks (), get_path (), trans ().inverted ());
+  m_points.swap (points);
+  if (path.points () < 2) {
+    return false;
+  }
+
+  m_points.clear ();
+  const auto t = trans ().inverted ();
+  for (db::Path::iterator p = path.begin (); p != path.end (); ++p) {
+    m_points.push_back (t * *p);
+  }
+
+  //  The point that was placed last can go back on its segment for a bend. A length is entered from what is on display.
+  const size_t n = points.size () - 2;
+  if (n > 0 && m_points.size () > n + 1 && trans () * m_points [n - 1] == trans () * points [n - 1] &&
+      db::Edge (trans () * points [n - 1], trans () * m_last).contains (trans () * m_points [n])) {
+    m_shown_last = std::make_pair (m_last, m_points [n]);
+  }
+  return true;
+}
+
+const db::DPoint &
+PathService::shown_last () const
+{
+  return m_shown_last.first == m_last ? m_shown_last.second : m_last;
+}
+
+bool
+PathService::restore_routed_click ()
+{
+  if (m_routed_clicks.empty () || m_routed_clicks.back ().size != m_points.size ()) {
+    return false;
+  }
+  const RoutedClick click = m_routed_clicks.back ();
+  m_routed_clicks.pop_back ();
+  m_points = click.points;
+  m_last = m_points.end () [-2] = click.last;
+  m_before_click = click.before_click;
+  return true;
+}
+
+//  Moves the end of what constrain_path has made. The placed points stay.
+void
+PathService::move_end (const db::DPoint &p)
+{
+  if (p.equal (m_points.back ())) {
+    return;
+  }
+  if (m_corner) {
+    m_points.erase (m_points.end () - 2);
+    m_points.back () = p;
+    m_corner = add_corner (m_points, 0.0);
+  } else {
+    m_points.back () = p;
+  }
+}
+
+//  Returns true if there are new bends before the last point
+bool
+PathService::constrain_path ()
+{
+  m_corner = false;
+  m_shown_last = std::make_pair (m_last, m_last);
+  update_width ();
+  if (route_path ()) {
+    return true;
+  }
+  const db::DPoint start = m_points.front ();
+  const bool first = can_constrain_first () && trans () * start != trans () * m_points.back ();
+  if (first) {
+    // Remove cursor jitter before interpreting a perpendicular offset.
+    db::DPoint axis = constrain_shape ("path-axis", m_points.back (), get_path ());
+    if (trans () * axis != trans () * start) {
+      m_points.back () = axis;
+    }
+  }
+  //  Only the free end moves. The placed points stay where they were clicked or entered.
+  if (m_keeps >= 0.0 && m_points.size () > 2) {
+    m_corner = add_corner (m_points, m_keeps);
+  }
+  move_end (constrain_shape (first ? "path-first" : "path", m_points.back (), get_path ()));
+  return m_corner;
+}
+
+void
+PathService::preview_path ()
+{
+  //  Keep the rubber-band input unmodified between events. The next
+  //  click/Enter must use the current mode, grid and connectivity.
+  if (m_points.size () < 2 || editor_hooks ().empty ()) {
+    update_via ();
+    update_marker ();
+    update_via_marker ();
+    return;
+  }
+  const std::vector<db::DPoint> points = m_points;
+  constrain_path ();
+  if (m_placing_via) {
+    refresh_via ();
+    move_end (constrain_shape (via_tool ().c_str (), m_points.back (), get_path ()));
+  }
   update_via ();
+  update_marker ();
+  update_via_marker ();
+  m_points = points;
 }
 
 bool 
 PathService::do_mouse_click (const db::DPoint &p)
 {
   if (m_points.size () >= 1) {
+    const std::vector<db::DPoint> points = m_points;
+    if (can_constrain_first ()) {
+      set_last_point (p);
+    }
+    if (m_placing_via) {
+      if (place_via ()) {
+        m_redo.clear ();
+      } else {
+        reject_click ();
+      }
+      return false;
+    }
+    const bool routed = constrain_path ();
+    if (veto_point ("path", get_path ())) {
+      m_points = points;
+      finish_shape (false);
+      reject_click ();
+      return false;
+    }
+    //  The next segment starts empty until the pointer moves. The raw position
+    //  is off the wire when the click was projected on an axis or corrected.
+    //  Enter would add that difference as a bend that no preview has shown.
+    const db::DPoint next = m_points.back ();
+    if (routed) {
+      m_routed_clicks.push_back (RoutedClick { m_points.size () + 1, points, m_last, m_before_click });
+    }
+    m_redo.clear ();
+    m_before_click = m_last;
     m_last = m_points.back ();
     m_points.push_back (db::DPoint ());
-    set_last_point (p);
+    set_last_point (next);
   }
   return false;
 }
@@ -144,38 +382,175 @@ PathService::do_mouse_click (const db::DPoint &p)
 void
 PathService::do_delete ()
 {
+  stop_via ();
+
   if (m_points.size () > 2) {
+    m_redo.push_back (redo_step_of_points (false));
+  }
+
+  if (restore_routed_click ()) {
+
+    set_last_point (mouse_pos ());
+    preview_path ();
+
+  } else if (m_points.size () > 2) {
 
     m_points.erase (m_points.end () - 2);
+    if (can_constrain_first ()) {
+      // Undo the adjustment along with the fixed endpoint. The pointer
+      // may have moved, or the user may have disabled corrections.
+      m_last = m_points.front () = m_start;
+      set_last_point (mouse_pos ());
+      preview_path ();
+      return;
+    }
     m_last = m_points.end()[-2];
+    m_before_click = m_points.size () > 2 ? m_points.end ()[-3] : m_last;
+    if (m_keeps >= 0.0) {
+      set_last_point (mouse_pos ());
+      preview_path ();
+      return;
+    }
 
-    update_marker ();
+    update_width ();
     update_via ();
+    update_marker ();
 
   } else if (! m_previous_segments.empty ()) {
 
+    const bool wire = ! m_previous_segments.back ().path_shape.is_null ();
+    const std::vector<db::DPoint> placed = m_previous_segments.back ().placed;
     pop_segment ();
+    if (wire) {
+      m_redo.push_back (redo_step_of_points (true));
+      m_redo.back ().placed = placed;
+    } else {
+      m_redo.clear ();
+    }
+
+  } else {
+
+    //  Only the start is left. The next step back gives up the drawing, but
+    //  never reaches what was in the layout before.
+    edit_cancel ();
 
   }
 
 }
 
+PathService::RedoStep
+PathService::redo_step_of_points (bool via) const
+{
+  return RedoStep { m_points, m_last, m_before_click, m_target, m_routed_clicks, via, m_via_def, m_via_dir, { } };
+}
+
+bool
+PathService::can_redo_step () const
+{
+  return ! m_redo.empty ();
+}
+
+void
+PathService::do_redo ()
+{
+  if (m_redo.empty ()) {
+    return;
+  }
+
+  const RedoStep step = m_redo.back ();
+  m_redo.pop_back ();
+
+  stop_via ();
+  m_points = step.points;
+  m_last = step.last;
+  m_before_click = step.before_click;
+  m_target = step.target;
+  m_routed_clicks = step.routed_clicks;
+  m_keeps = keeps_points (m_points);
+
+  if (step.via) {
+    //  The via is checked and placed again. The way to it is not planned anew: that depends on where the pointer was.
+    m_via_def = step.via_def;
+    m_via_dir = step.via_dir;
+    m_placing_via = true;
+    if (! place_via (&step.placed)) {
+      m_redo.push_back (step);
+      return;
+    }
+  }
+
+  set_last_point (mouse_pos ());
+  preview_path ();
+}
+
 void
 PathService::do_finish_edit (bool accept)
 {
+  if (accept && m_placing_via && ! place_via ()) {
+    return;
+  }
+
+  const std::vector<db::DPoint> points = m_points;
   //  one point is reserved for the "current one" if accept is false
   if (! accept && ! m_points.empty ()) {
     m_points.pop_back ();
   }
+  if (! m_previous_segments.empty () && (m_points.empty () || m_points.front ().equal (m_points.back ())) && m_points.size () <= 2) {
+    //  The drawing ends with the via. There is no wire on the new layer.
+    close_editor_hooks (false);
+    join_segments ();
+    m_width = m_configured_width;
+    return;
+  }
   if (m_points.size () < 2) {
+    m_points = points;
     throw tl::Exception (tl::to_string (tr ("A path must have at least 2 points")));
   }
 
-  deliver_shape (get_path ());
+  bool vetoed = false;
+  if (accept) {
+    //  A click checks the bends supplied by a script. The Enter key does as well.
+    vetoed = constrain_path () && veto_point ("path", get_path ());
+  } else {
+    update_width ();
+  }
+  const db::Path path = get_path ();
 
-  commit_recent ();
+  //  A path under check stays at its first point where nothing legal can be drawn.
+  //  Finishing it there ends the drawing without an invisible shape. A path shorter
+  //  than half of its width is only the noise of the hand at that point.
+  double length = 0.0;
+  for (db::Path::iterator p = path.begin (), q = p; p != path.end (); q = p, ++p) {
+    length += (*p - *q).double_length ();
+  }
+  if (combine_mode () == CM_Add && ! editor_hooks ().empty () && manager () && db::EditGuard::attached (manager ()) &&
+      length < 0.5 * path.width ()) {
+    close_editor_hooks (false);
+    stop_via ();
+    join_segments ();
+    m_width = m_configured_width;
+    return;
+  }
 
-  close_editor_hooks (true);
+  const db::Polygon poly = path_polygon (path);
+  bool finished = finish_shape (! vetoed && (poly.is_empty () ? deliver_shape (path) : deliver_shape (poly)));
+  m_width = m_configured_width;
+
+  if (finished) {
+    stop_via ();
+    join_segments ();
+  } else {
+    //  Undo the input that was rejected: the click before the double click,
+    //  or only the corrections made for the Enter key. Unlike do_delete, this
+    //  must not update a via, which would be a new transaction.
+    m_points = points;
+    if (! accept && ! restore_routed_click ()) {
+      //  An orthogonal segment or a correction may have moved the point before.
+      m_points.erase (m_points.end () - 2);
+      m_last = m_points.end () [-2] = m_before_click;
+    }
+    update_marker ();
+  }
 }
 
 void
@@ -190,11 +565,38 @@ PathService::function (const std::string &name, const std::string &value)
 
       if (m_points.size () >= 2) {
 
-        m_last = m_points.back () = m_points.end () [-2] + dim;
+        resume_editing ();
+        const std::vector<db::DPoint> points = m_points;
+        const db::DPoint last = shown_last ();
+        const bool moved = trans () * last != trans () * m_last;
+        if (moved) {
+          m_points.end () [-2] = last;
+        }
+        bool corner = false;
+        if (m_keeps >= 0.0) {
+          //  From the placed point, with a corner if both numbers are there
+          m_points.back () = last + dim;
+          corner = add_corner (m_points, 0.0);
+        } else {
+          m_points.back () = m_points.end () [-2] + dim;
+        }
+        if (veto_point ("path", get_path ())) {
+          m_points = points;
+          finish_shape (false);
+          return;
+        }
+        if (corner || moved) {
+          m_routed_clicks.push_back (RoutedClick { m_points.size () + 1, points, m_last, m_before_click });
+        }
+        m_redo.clear ();
+        m_before_click = m_last;
+        m_last = m_target = m_points.back ();
         m_points.push_back (m_last);
+        m_keeps = keeps_points (m_points);
 
-        update_marker ();
+        update_width ();
         update_via ();
+        update_marker ();
 
       }
 
@@ -204,17 +606,35 @@ PathService::function (const std::string &name, const std::string &value)
   }
 }
 
+db::Polygon
+PathService::path_polygon (const db::Path &path)
+{
+  if (path.points () < 2 || combine_mode () != CM_Add || editor_hooks ().empty () ||
+      ! manager () || manager ()->transacting () || ! db::EditGuard::attached (manager ())) {
+    return db::Polygon ();
+  }
+  return request_path_polygon (editor_hooks (), path, trans ().inverted ());
+}
+
 void
 PathService::update_marker ()
 {
+  // Keep the centerline for editing, but show and validate the same outline.
+  const db::Path path = get_path ();
+  const db::Polygon poly = path_polygon (path);
   lay::Marker *marker = dynamic_cast<lay::Marker *> (edit_marker ());
   if (marker) {
 
-    db::Path path (get_path ());
-    marker->set (path, db::VCplxTrans (1.0 / layout ().dbu ()) * trans ().inverted ());
+    const auto t = db::VCplxTrans (1.0 / layout ().dbu ()) * trans ().inverted ();
+    if (poly.is_empty ()) {
+      marker->set (path, t);
+    } else {
+      marker->set (poly, t);
+    }
 
     if (m_points.size () >= 2) {
-      db::DVector dim = m_points.back () - m_points.end () [-2];
+      //  What can be entered starts at the placed point
+      db::DVector dim = m_points.back () - (m_keeps >= 0.0 ? shown_last () : m_points.end () [-2]);
       view ()->message (std::string ("lx: ") +
                         tl::micron_to_string (dim.x ()) +
                         std::string ("  ly: ") +
@@ -233,7 +653,11 @@ PathService::update_marker ()
   if (! editor_hooks ().empty ()) {
     call_editor_hooks (editor_hooks (), &edt::EditorHooks::begin_new_shapes);
     try {
-      deliver_shape_to_hooks (get_path ());
+      if (poly.is_empty ()) {
+        deliver_shape_to_hooks (path);
+      } else {
+        deliver_shape_to_hooks (poly);
+      }
     } catch (...) {
       //  ignore exceptions
     }
@@ -242,14 +666,18 @@ PathService::update_marker ()
 }
 
 db::Path 
-PathService::get_path () const
+PathService::get_path (bool width_probe) const
 {
   db::Path path;
 
   std::vector<db::Point> points_dbu;
-  points_dbu.reserve (m_points.size ());
-  for (std::vector<db::DPoint>::const_iterator p = m_points.begin (); p != m_points.end (); ++p) {
-    points_dbu.push_back (trans () * *p);
+  if (width_probe) {
+    points_dbu.assign (2, trans () * m_points.front ());
+  } else {
+    points_dbu.reserve (m_points.size ());
+    for (std::vector<db::DPoint>::const_iterator p = m_points.begin (); p != m_points.end (); ++p) {
+      points_dbu.push_back (trans () * *p);
+    }
   }
 
   path.width (trans ().ctrans (m_width));
@@ -273,6 +701,8 @@ PathService::get_path () const
 void 
 PathService::do_cancel_edit ()
 {
+  stop_via ();
+  m_width = m_configured_width;
   close_editor_hooks (false);
 }
 
@@ -292,7 +722,8 @@ PathService::via (int dir)
   }
 
   if (editing ()) {
-    via_editing (dir);
+    resume_editing ();
+    toggle_via (dir);
   } else {
     via_initial (dir);
   }
@@ -439,6 +870,23 @@ PathService::via_initial (int dir)
 
   set_layer (lp, cv_index);
 
+  {
+    //  Check the landing before anything is changed
+    const std::string tool = "path-via:" + via_def.via_type.name;
+    const db::DPoint pp = snap2 (pos);
+    m_previous_segments.clear ();
+    m_points.assign (2, pp);
+    open_editor_hooks ();
+    m_points.assign (2, constrain_shape (tool.c_str (), pp, get_path ()));
+    const bool vetoed = veto_point (tool.c_str (), get_path ());
+    close_editor_hooks (false);
+    if (vetoed) {
+      m_points.clear ();
+      return;
+    }
+    pos = m_points.back ();
+  }
+
   bool is_bottom = via_def.via_type.bottom.log_equal (lp);
   db::LayerProperties lp_new = is_bottom ? via_def.via_type.top : via_def.via_type.bottom;
 
@@ -453,7 +901,18 @@ PathService::via_initial (int dir)
     db::Instance via_instance = make_via (via_def, 0.0, 0.0, 0.0, 0.0, m_last);
 
     push_segment (db::Shape (), via_instance, via_def.via_type, transaction.id ());
+
+    if (! commit_shapes (transaction)) {
+      m_previous_segments.clear ();
+      change_edit_layer (lp);
+      edit_cancel ();
+      return;
+    }
   }
+
+  // begin_edit could not query the width inside the via transaction.
+  update_width ();
+  update_marker ();
 }
 
 void
@@ -549,22 +1008,152 @@ PathService::compute_via_wh (double &w, double &h, const db::DVector &dwire, dou
   h = floor (h / grid + db::epsilon) * grid;
 }
 
-void
-PathService::via_editing (int dir)
+std::string
+PathService::via_tool () const
 {
-  //  not enough points to form a path
+  return "path-via:" + m_via_def.via_type.name;
+}
+
+//  The number of cuts can change while the via follows the pointer. With a
+//  choice of several vias the one from the menu stays.
+void
+PathService::refresh_via ()
+{
+  const auto via_defs = db::find_via_definitions_for (layout ().technology_name (), layout ().get_properties (layer ()), m_via_dir);
+  if (via_defs.size () == 1) {
+    m_via_def = via_defs.front ();
+  }
+}
+
+//  Nothing is changed before the click. The same key takes the via away again.
+void
+PathService::toggle_via (int dir)
+{
   if (m_points.size () < 2) {
     return;
   }
 
-  db::LayerProperties lp = layout ().get_properties (layer ());
+  if (m_placing_via && (dir == 0 || dir == m_via_dir)) {
+    stop_via ();
+  } else {
+    db::SelectedViaDefinition via_def;
+    if (! get_via_for (layout ().get_properties (layer ()), cv_index (), dir, via_def)) {
+      return;
+    }
+    m_via_def = via_def;
+    m_via_dir = dir;
+    m_placing_via = true;
+  }
 
-  db::SelectedViaDefinition via_def;
-  if (! get_via_for (lp, cv_index (), dir, via_def)) {
+  preview_path ();
+}
+
+void
+PathService::stop_via ()
+{
+  m_placing_via = false;
+  m_via_markers.clear ();
+}
+
+std::map<std::string, tl::Variant>
+PathService::via_parameters (const db::DVector &dwire)
+{
+  const bool is_bottom = m_via_def.via_type.bottom.log_equal (layout ().get_properties (layer ()));
+
+  double w = 0.0, h = 0.0;
+  compute_via_wh (w, h, dwire, m_endext, is_bottom ? m_via_def.via_type.bottom_grid : m_via_def.via_type.top_grid);
+
+  std::map<std::string, tl::Variant> params;
+  params.insert (std::make_pair ("via", tl::Variant (m_via_def.via_type.name)));
+  params.insert (std::make_pair ("w_bottom", tl::Variant (is_bottom ? w : 0.0)));
+  params.insert (std::make_pair ("h_bottom", tl::Variant (is_bottom ? h : 0.0)));
+  params.insert (std::make_pair ("w_top", tl::Variant (is_bottom ? 0.0 : w)));
+  params.insert (std::make_pair ("h_top", tl::Variant (is_bottom ? 0.0 : h)));
+  return params;
+}
+
+//  Shows the metal and the cuts of the via at the end of the wire, taken from
+//  the library. The layout itself stays as it is.
+void
+PathService::update_via_marker ()
+{
+  m_via_markers.clear ();
+  if (! m_placing_via || m_points.size () < 2 || ! m_via_def.lib) {
     return;
   }
 
+  db::Layout &lib_layout = m_via_def.lib->layout ();
+  const db::cell_index_type ci = lib_layout.get_pcell_variant_dict (m_via_def.pcell, via_parameters (m_points.back () - m_points.end () [-2]));
+  const db::Point at = trans () * m_points.back ();
+  const db::ICplxTrans place = db::ICplxTrans (db::Trans (at - db::Point ())) * db::ICplxTrans (lib_layout.dbu () / layout ().dbu ());
+  const auto t = db::VCplxTrans (1.0 / layout ().dbu ()) * trans ().inverted ();
+
+  for (unsigned int l = 0; l < lib_layout.layers (); ++l) {
+    if (! lib_layout.is_valid_layer (l)) {
+      continue;
+    }
+    lay::LayerPropertiesConstIterator lay_iter = view ()->find_layer (cv_index (), lib_layout.get_properties (l));
+    for (db::RecursiveShapeIterator s (lib_layout, lib_layout.cell (ci), l); ! s.at_end (); ++s) {
+      db::Polygon poly;
+      if (! s->polygon (poly)) {
+        continue;
+      }
+      std::unique_ptr<lay::Marker> marker (new lay::Marker (view (), cv_index ()));
+      marker->set (poly.transformed (place * s.trans ()), t);
+      if (! lay_iter.is_null () && ! lay_iter.at_end ()) {
+        marker->set_color (tl::Color (lay_iter->eff_frame_color (true)));
+        marker->set_dither_pattern (lay_iter->eff_dither_pattern (true));
+      }
+      m_via_markers.push_back (std::move (marker));
+    }
+  }
+}
+
+//  One Undo after the end takes back the whole drawing
+void
+PathService::join_segments ()
+{
+  if (manager () && ! manager ()->transacting ()) {
+    db::Manager::transaction_id_t last = manager ()->transaction_id_for_undo ();
+    for (auto ps = m_previous_segments.rbegin (); ps != m_previous_segments.rend (); ++ps) {
+      if (ps->transaction_id != last) {
+        last = manager ()->join_undo (ps->transaction_id, last);
+      }
+    }
+  }
+  m_previous_segments.clear ();
+}
+
+//  Returns false if the via was refused. Then nothing has changed.
+//  "placed" is the wire of an earlier click, which Redo repeats.
+bool
+PathService::place_via (const std::vector<db::DPoint> *placed)
+{
+  refresh_via ();
+  const db::SelectedViaDefinition via_def = m_via_def;
+  const db::LayerProperties lp = layout ().get_properties (layer ());
+
+  const std::vector<db::DPoint> points = m_points;
+  const std::string tool = via_tool ();
+  bool routed = true;
+  if (placed) {
+    update_width ();
+    m_points = *placed;
+  } else {
+    routed = constrain_path ();
+    move_end (constrain_shape (tool.c_str (), m_points.back (), get_path ()));
+  }
+
+  //  Check the wire together with the via before anything is changed
+  if (veto_point (tool.c_str (), get_path ())) {
+    m_points = points;
+    finish_shape (false);
+    update_marker ();
+    return false;
+  }
+
   commit_recent ();
+  const double configured_width = m_configured_width;
 
   bool is_bottom = via_def.via_type.bottom.log_equal (lp);
   db::LayerProperties lp_new = is_bottom ? via_def.via_type.top : via_def.via_type.bottom;
@@ -585,23 +1174,45 @@ PathService::via_editing (int dir)
   db::DPoint via_pos = m_points.back ();
 
   {
+    const db::Path path = get_path ();
+    const db::Polygon poly = path_polygon (path);
     db::Transaction transaction (manager (), tl::to_string (tr ("Create path segment")));
 
-    db::Shape path_shape = cell ().shapes (layer ()).insert (get_path ());
+    db::Shapes &shapes = cell ().shapes (layer ());
+    db::Shape path_shape = poly.is_empty () ? shapes.insert (path) : shapes.insert (poly);
     db::Instance via_instance = make_via (via_def, w_bottom, h_bottom, w_top, h_top, via_pos);
 
     push_segment (path_shape, via_instance, via_def.via_type, transaction.id ());
+    // Popping the via must restore the raw segment, so a new constraint
+    // is never applied to an already corrected endpoint.
+    if (routed || (m_previous_segments.size () == 1 && m_points.size () == 2)) {
+      m_previous_segments.back ().points = points;
+    }
 
     change_edit_layer (lp_new);
+
+    if (! commit_shapes (transaction)) {
+      //  The path and the via are gone. Continue from the points before.
+      m_previous_segments.pop_back ();
+      m_points = points;
+      change_edit_layer (lp);
+      finish_shape (false);
+      update_marker ();
+      return false;
+    }
   }
 
+  stop_via ();
   m_points.clear ();
   m_points.push_back (via_pos);
   m_points.push_back (via_pos);
-  m_last = m_points.back ();
+  m_last = m_target = m_before_click = m_points.back ();
+  m_routed_clicks.clear ();
 
-  update_marker ();
+  inherit_width (configured_width);
   update_via ();
+  update_marker ();
+  return true;
 }
 
 void
@@ -642,12 +1253,38 @@ PathService::update_via ()
   }
 
   //  change the via PCell
+  const auto previous_cell = ps.via_instance.cell_index ();
+  const db::CellInstArray previous = ps.via_instance.cell_inst ();
+  const bool standalone = manager () && ! manager ()->transacting ();
+  bool changed = false;
 
   {
-    db::Transaction transaction (manager () && ! manager ()->transacting () ? manager () : 0, std::string (), ps.transaction_id);
+    db::Transaction transaction (standalone ? manager () : 0, std::string (), ps.transaction_id);
     ps.via_instance = via_parent_cell->change_pcell_parameters (ps.via_instance, params);
 
+    changed = ps.via_instance.cell_index () != previous_cell;
+
     layout ().cleanup ();
+
+    if (standalone && ! commit_shapes (transaction)) {
+      //  The guard refused the change. The rollback has created the previous
+      //  via again, so the reference to it is not valid any more.
+      ps.via_instance = db::Instance ();
+      for (db::Cell::const_iterator i = via_parent_cell->begin (); ! i.at_end (); ++i) {
+        if (i->cell_inst () == previous) {
+          ps.via_instance = *i;
+          break;
+        }
+      }
+    }
+  }
+
+  // Replacing a via variant can signal a cellview change and invalidate
+  // the active preview, also when the guard has put the previous one back.
+  // Restore its layer before delivering the marker.
+  if (! editor_hooks ().empty () && changed) {
+    close_editor_hooks (false);
+    open_editor_hooks ();
   }
 }
 
@@ -657,11 +1294,15 @@ PathService::push_segment (const db::Shape &shape, const db::Instance &instance,
   m_previous_segments.push_back (PathSegment ());
 
   PathSegment &ps = m_previous_segments.back ();
-  ps.points = m_points;
+  ps.points = ps.placed = m_points;
   ps.last_point = m_last;
+  ps.target = m_target;
+  ps.routed_clicks = m_routed_clicks;
   ps.path_shape = shape;
   ps.via_instance = instance;
   ps.via_type = via_type;
+  ps.via_def = m_via_def;
+  ps.via_dir = m_via_dir;
   ps.layer = layout ().get_properties (layer ());
   ps.cv_index = cv_index ();
   ps.transaction_id = transaction_id;
@@ -710,10 +1351,16 @@ PathService::pop_segment ()
 
   }
 
+  // set_layer restores the selection silently. Rebind the hooks so that
+  // the restored segment is checked against its own layer again.
+  close_editor_hooks (false);
   set_layer (ps.layer, ps.cv_index);
+  open_editor_hooks ();
 
   m_points = ps.points;
   m_last = ps.last_point;
+  m_target = ps.target;
+  m_routed_clicks = ps.routed_clicks;
 
   for (auto i = ps.config.begin (); i != ps.config.end (); ++i) {
     dispatcher ()->config_set (i->first, i->second);
@@ -723,7 +1370,21 @@ PathService::pop_segment ()
   m_needs_update = false;
   dispatcher ()->config_end ();
 
-  update_marker ();
+  //  As in KiCad, the via is at the end of the wire again and can be placed
+  //  elsewhere or taken away.
+  if (! ps.path_shape.is_null ()) {
+    m_via_def = ps.via_def;
+    m_via_dir = ps.via_dir;
+    m_placing_via = true;
+  }
+
+  m_keeps = keeps_points (m_points);
+  if (can_constrain_first () || m_placing_via) {
+    preview_path ();
+  } else {
+    update_width ();
+    update_marker ();
+  }
 }
 
 bool 
@@ -735,7 +1396,8 @@ PathService::configure (const std::string &name, const std::string &value)
   }
 
   if (name == cfg_edit_path_width) {
-    tl::from_string (value, m_width);
+    tl::from_string (value, m_configured_width);
+    m_width = m_configured_width;
     m_needs_update = true;
     return true; // taken
   }
@@ -772,8 +1434,9 @@ void
 PathService::config_finalize ()
 {
   if (m_needs_update) {
-    update_marker ();
+    update_width ();
     update_via ();
+    update_marker ();
     m_needs_update = false;
   }
 

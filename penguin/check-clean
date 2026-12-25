@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Build and test exactly the committed source, without writing to the checkout.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+out=${1:-$root/build-penguin/acceptance-$(date +%Y%m%d-%H%M%S)}
+mkdir -p "$(dirname "$out")"
+mkdir "$out"
+out=$(cd "$out" && pwd)
+if [[ -n ${PENGUIN_EDA:-} ]]; then
+  PENGUIN_EDA=$(cd "$PENGUIN_EDA" && pwd)
+  export PENGUIN_EDA
+fi
+if [[ -z ${KICAD_REFERENCE:-} && -d $root/build-penguin/kicad ]]; then
+  export KICAD_REFERENCE="$root/build-penguin/kicad"
+fi
+git rev-parse HEAD >"$out/revision"
+mkdir "$out/src"
+git archive HEAD | tar -xf - -C "$out/src"
+cd "$out/src"
+echo "Building $(cat "$out/revision") in $out"
+./penguin/build >"$out/build.log" 2>&1 || { tail -50 "$out/build.log" >&2; exit 1; }
+export PENGUIN_BENCHMARK=1
+./penguin/test "$out/tests"

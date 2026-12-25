@@ -1,0 +1,62 @@
+{
+ "version": 1,
+ "cell": "CurrentMirror",
+ "pdk": "TR-1um",
+ "spice": ".subckt CurrentMirror REF OUT GND\nMM1 REF REF GND GND NMOS w=6.8e-06 l=1e-06 m=1\nMM2 OUT REF GND GND NMOS w=6.8e-06 l=1e-06 m=1\n.ends\n",
+ "warnings": [],
+ "parameters": {},
+ "blocks": [],
+ "devices": [
+  {
+   "name": "M1",
+   "kind": "nmos",
+   "pins": {
+    "D": "REF",
+    "G": "REF",
+    "S": "GND",
+    "BG": "GND"
+   },
+   "rotation": 0,
+   "mirror": true,
+   "model": "NMOS",
+   "w": 6.8,
+   "l": 1.0,
+   "m": 1,
+   "nf": 2
+  },
+  {
+   "name": "M2",
+   "kind": "nmos",
+   "pins": {
+    "D": "OUT",
+    "G": "REF",
+    "S": "GND",
+    "BG": "GND"
+   },
+   "rotation": 0,
+   "mirror": false,
+   "model": "NMOS",
+   "w": 6.8,
+   "l": 1.0,
+   "m": 1,
+   "nf": 2
+  }
+ ],
+ "ports": [
+  {
+   "name": "p1",
+   "kind": "iopin",
+   "net": "REF"
+  },
+  {
+   "name": "p2",
+   "kind": "iopin",
+   "net": "OUT"
+  },
+  {
+   "name": "p3",
+   "kind": "iopin",
+   "net": "GND"
+  }
+ ]
+}

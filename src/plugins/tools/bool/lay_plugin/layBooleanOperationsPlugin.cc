@@ -30,6 +30,8 @@
 #include "layMainWindow.h"
 
 #include "dbShapeProcessor.h"
+#include "dbEditGuard.h"
+#include "dbManager.h"
 
 #include <QApplication>
 
@@ -113,7 +115,13 @@ public:
 
       bool supports_undo = true;
 
-      if (mp_view->manager () && mp_view->manager ()->is_enabled ()) {
+      //  A guard can only inspect and roll back a transaction
+      bool guarded = db::EditGuard::attached (mp_view->manager ());
+      if (guarded && ! mp_view->manager ()->is_enabled ()) {
+        throw tl::Exception (tl::to_string (QObject::tr ("Protected edits require undo buffering")));
+      }
+
+      if (! guarded && mp_view->manager () && mp_view->manager ()->is_enabled ()) {
 
         lay::TipDialog td (QApplication::activeWindow (),
                            tl::to_string (QObject::tr ("Undo buffering for the following operation can be memory and time consuming.\nChoose \"Yes\" to use undo buffering or \"No\" for no undo buffering. Warning: in the latter case, the undo history will be lost.\n\nChoose undo buffering?")), 
@@ -129,7 +137,7 @@ public:
         supports_undo = (button == lay::TipDialog::yes_button);
 
       } else {
-        supports_undo = false;
+        supports_undo = guarded;
       }
 
       if (mp_view->manager ()) {
@@ -208,7 +216,11 @@ public:
 
       } catch (...) {
         if (supports_undo && mp_view->manager ()) {
-          mp_view->manager ()->commit ();
+          if (guarded) {
+            mp_view->manager ()->cancel ();
+          } else {
+            mp_view->manager ()->commit ();
+          }
         }
         throw;
       }
@@ -250,7 +262,13 @@ public:
 
       bool supports_undo = true;
 
-      if (mp_view->manager () && mp_view->manager ()->is_enabled ()) {
+      //  A guard can only inspect and roll back a transaction
+      bool guarded = db::EditGuard::attached (mp_view->manager ());
+      if (guarded && ! mp_view->manager ()->is_enabled ()) {
+        throw tl::Exception (tl::to_string (QObject::tr ("Protected edits require undo buffering")));
+      }
+
+      if (! guarded && mp_view->manager () && mp_view->manager ()->is_enabled ()) {
 
         lay::TipDialog td (QApplication::activeWindow (),
                            tl::to_string (QObject::tr ("Undo buffering for the following operation can be memory and time consuming.\nChoose \"Yes\" to use undo buffering or \"No\" for no undo buffering. Warning: in the latter case, the undo history will be lost.\n\nChoose undo buffering?")), 
@@ -266,7 +284,7 @@ public:
         supports_undo = (button == lay::TipDialog::yes_button);
 
       } else {
-        supports_undo = false;
+        supports_undo = guarded;
       }
 
       if (mp_view->manager ()) {
@@ -323,7 +341,11 @@ public:
 
       } catch (...) {
         if (supports_undo && mp_view->manager ()) {
-          mp_view->manager ()->commit ();
+          if (guarded) {
+            mp_view->manager ()->cancel ();
+          } else {
+            mp_view->manager ()->commit ();
+          }
         }
         throw;
       }
@@ -365,7 +387,13 @@ public:
 
       bool supports_undo = true;
 
-      if (mp_view->manager () && mp_view->manager ()->is_enabled ()) {
+      //  A guard can only inspect and roll back a transaction
+      bool guarded = db::EditGuard::attached (mp_view->manager ());
+      if (guarded && ! mp_view->manager ()->is_enabled ()) {
+        throw tl::Exception (tl::to_string (QObject::tr ("Protected edits require undo buffering")));
+      }
+
+      if (! guarded && mp_view->manager () && mp_view->manager ()->is_enabled ()) {
 
         lay::TipDialog td (QApplication::activeWindow (),
                            tl::to_string (QObject::tr ("Undo buffering for the following operation can be memory and time consuming.\nChoose \"Yes\" to use undo buffering or \"No\" for no undo buffering. Warning: in the latter case, the undo history will be lost.\n\nChoose undo buffering?")), 
@@ -381,7 +409,7 @@ public:
         supports_undo = (button == lay::TipDialog::yes_button);
 
       } else {
-        supports_undo = false;
+        supports_undo = guarded;
       }
 
       db::Coord dx_int, dy_int;
@@ -442,7 +470,11 @@ public:
 
       } catch (...) {
         if (supports_undo && mp_view->manager ()) {
-          mp_view->manager ()->commit ();
+          if (guarded) {
+            mp_view->manager ()->cancel ();
+          } else {
+            mp_view->manager ()->commit ();
+          }
         }
         throw;
       }

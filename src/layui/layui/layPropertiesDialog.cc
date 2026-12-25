@@ -25,6 +25,7 @@
 #include "layPropertiesDialog.h"
 
 #include "tlLog.h"
+#include "dbEditGuard.h"
 #include "layEditable.h"
 #include "layProperties.h"
 #include "layDispatcher.h"
@@ -33,6 +34,8 @@
 
 #include "ui_PropertiesDialog.h"
 
+#include <exception>
+#include <QScopedValueRollback>
 #include <QStackedLayout>
 #include <QAbstractItemModel>
 #include <QModelIndex>
@@ -50,12 +53,21 @@ typedef qint32 tree_id_type;
 //  PropertiesTreeModel definition and implementation
 
 class PropertiesTreeModel
-  : public QAbstractItemModel
+  : public QAbstractItemModel, public tl::Object
 {
 public:
   PropertiesTreeModel (PropertiesDialog *dialog, int icon_width, int icon_height)
     : QAbstractItemModel (dialog), mp_dialog (dialog), m_icon_width (icon_width), m_icon_height (icon_height)
-  { }
+  {
+    lay::Editable::selection_invalidated_event ().add (this, &PropertiesTreeModel::selection_invalidated);
+  }
+
+  void stop_observing ()
+  {
+    lay::Editable::selection_invalidated_event ().remove (this, &PropertiesTreeModel::selection_invalidated);
+  }
+
+  bool selection_replaced = false;
 
   int columnCount (const QModelIndex &) const
   {
@@ -64,6 +76,11 @@ public:
 
   QVariant data (const QModelIndex &index, int role) const
   {
+    if (mp_dialog->m_applying) {
+      // Validation and rollback may process paint events while the selection
+      // has already been cleared and the pages have yet to be rebound.
+      return QVariant ();
+    }
     if (role == Qt::DisplayRole) {
       if (tree_id_type (index.internalId ()) < tree_id_type (mp_dialog->properties_pages ().size ())) {
         return tl::to_qstring (mp_dialog->properties_pages () [index.internalId ()]->description (index.row ()));
@@ -181,6 +198,29 @@ public:
   }
 
 private:
+  void selection_invalidated (const lay::Editable *source)
+  {
+    for (auto page : mp_dialog->properties_pages ()) {
+      if (page->editable () != source) {
+        continue;
+      }
+      if (mp_dialog->m_applying) {
+        // The dialog rebinds its own edits. Even a replacement of the same
+        // size during validation invalidates the pages' selection pointers.
+        selection_replaced = true;
+      } else {
+        // An external command owns the incoming selection. Detach before
+        // the nodes disappear, without applying a pending field or undoing
+        // already accepted edits. The page may still be emitting a signal.
+        QScopedValueRollback<bool> applying (mp_dialog->m_applying, true);
+        mp_dialog->m_transaction_id = 0;
+        mp_dialog->disconnect ();
+        mp_dialog->QDialog::reject ();
+      }
+      return;
+    }
+  }
+
   PropertiesDialog *mp_dialog;
   int m_icon_width, m_icon_height;
 };
@@ -193,7 +233,7 @@ PropertiesDialog::PropertiesDialog (QWidget * /*parent*/, db::Manager *manager, 
     mp_manager (manager),
     mp_editables (editables),
     m_index (0), m_prev_index (-1),
-    m_auto_applied (false),
+    m_applying (false),
     m_transaction_id (0),
     m_signals_enabled (true)
 {
@@ -221,6 +261,7 @@ PropertiesDialog::PropertiesDialog (QWidget * /*parent*/, db::Manager *manager, 
   for (size_t i = 0; i < mp_properties_pages.size (); ++i) {
     mp_stack->addWidget (mp_properties_pages [i]);
     connect (mp_properties_pages [i], SIGNAL (edited ()), this, SLOT (properties_edited ()));
+    connect (mp_properties_pages [i], SIGNAL (judged ()), this, SLOT (update_buttons ()));
   }
 
   //  Add a label as a dummy 
@@ -310,19 +351,44 @@ PropertiesDialog::store_config ()
 void 
 PropertiesDialog::disconnect ()
 {
-  mp_editables->enable_edits (true);
-  
-  for (std::vector <lay::PropertiesPage *>::iterator p = mp_properties_pages.begin (); p != mp_properties_pages.end (); ++p) {
-    delete *p;
+  m_signals_enabled = false;
+  m_index = -1;
+  if (mp_tree_model) {
+    mp_tree_model->stop_observing ();
+  }
+  if (mp_ui) {
+    mp_ui->tree->setModel (nullptr);
+  }
+  for (auto p : mp_properties_pages) {
+    if (m_applying) {
+      // Selection invalidation can close the dialog inside a page signal.
+      p->blockSignals (true);
+      p->deleteLater ();
+    } else {
+      delete p;
+    }
   }
   mp_properties_pages.clear ();
-  m_index = -1;
+  mp_editables->enable_edits (true);
 }
 
 void
 PropertiesDialog::apply_to_all_pressed ()
 {
   mp_ui->relative_cbx->setEnabled (mp_ui->apply_to_all_cbx->isEnabled () && mp_ui->apply_to_all_cbx->isChecked ());
+  if (m_index >= 0 && m_index < int (mp_properties_pages.size ())) {
+    mp_properties_pages [m_index]->set_change_all (mp_ui->apply_to_all_cbx->isChecked ());
+  }
+}
+
+void
+PropertiesDialog::update_buttons ()
+{
+  bool valid = m_index >= 0 && m_index < int (mp_properties_pages.size ());
+  bool usable = valid && mp_properties_pages [m_index]->usable ();
+  mp_ui->prev_button->setEnabled (usable && any_prev ());
+  mp_ui->next_button->setEnabled (usable && any_next ());
+  mp_ui->ok_button->setEnabled (usable && ! mp_properties_pages [m_index]->readonly ());
 }
 
 void
@@ -331,17 +397,8 @@ PropertiesDialog::reduce_selection ()
 BEGIN_PROTECTED
 
   //  apply pending changes
-  if (m_index >= 0 && m_index < int (mp_properties_pages.size ()) && ! mp_properties_pages [m_index]->readonly ()) {
-
-    db::Transaction t (mp_manager, tl::to_string (QObject::tr ("Apply changes")), m_transaction_id);
-
-    mp_properties_pages [m_index]->apply (true);
-    mp_properties_pages [m_index]->update ();
-
-    if (! t.is_empty ()) {
-      m_transaction_id = t.id ();
-    }
-
+  if (! finish_changes ()) {
+    return;
   }
 
   //  confine the selection
@@ -363,6 +420,7 @@ BEGIN_PROTECTED
       }
     }
 
+    QScopedValueRollback<bool> applying (m_applying, true);
     (*p)->confine_selection (object_indexes);
 
   }
@@ -391,6 +449,7 @@ BEGIN_PROTECTED
   for (size_t i = 0; i < mp_properties_pages.size (); ++i) {
     mp_stack->addWidget (mp_properties_pages [i]);
     connect (mp_properties_pages [i], SIGNAL (edited ()), this, SLOT (properties_edited ()));
+    connect (mp_properties_pages [i], SIGNAL (judged ()), this, SLOT (update_buttons ()));
   }
 
   //  count the total number of objects
@@ -434,37 +493,27 @@ PropertiesDialog::selection_changed ()
 void
 PropertiesDialog::current_index_changed (const QModelIndex &index, const QModelIndex & /*previous*/)
 {
-  if (! m_signals_enabled) {
+  if (! m_signals_enabled || m_applying) {
     return;
+  }
+
+  if (index.isValid ()) {
+    try {
+      apply_changes (true);
+    } catch (...) {
+      // Discard incomplete input when switching objects.
+    }
+    if (mp_properties_pages.empty ()) {
+      return;
+    }
   }
 
   m_object_indexes.clear ();
   m_object_indexes.resize (mp_properties_pages.size ());
 
   if (! index.isValid ()) {
-
     m_index = -1;
-
   } else {
-
-    if (m_index >= 0 && m_index < int (mp_properties_pages.size ()) && ! mp_properties_pages [m_index]->readonly ()) {
-
-      try {
-
-        db::Transaction t (mp_manager, tl::to_string (QObject::tr ("Apply changes")), m_transaction_id);
-
-        mp_properties_pages [m_index]->apply (true);
-
-        if (! t.is_empty ()) {
-          m_transaction_id = t.id ();
-        }
-
-      } catch (...) {
-      }
-
-      mp_properties_pages [m_index]->update ();
-
-    }
 
     m_index = -1;
 
@@ -548,31 +597,28 @@ PropertiesDialog::update_controls ()
 
     mp_stack->setCurrentWidget (mp_none);
 
-    mp_ui->prev_button->setEnabled (false);
-    mp_ui->next_button->setEnabled (false);
     mp_ui->apply_to_all_cbx->setEnabled (false);
     mp_ui->relative_cbx->setEnabled (false);
-    mp_ui->ok_button->setEnabled (false);
     mp_ui->tree->setEnabled (false);
 
   } else {
 
     mp_stack->setCurrentWidget (mp_properties_pages [m_index]);
 
-    mp_ui->prev_button->setEnabled (any_prev ());
-    mp_ui->next_button->setEnabled (any_next ());
     mp_ui->apply_to_all_cbx->setEnabled (! mp_properties_pages [m_index]->readonly () && mp_properties_pages [m_index]->can_apply_to_all ());
     mp_ui->relative_cbx->setEnabled (mp_ui->apply_to_all_cbx->isEnabled () && mp_ui->apply_to_all_cbx->isChecked ());
-    mp_ui->ok_button->setEnabled (! mp_properties_pages [m_index]->readonly ());
     mp_ui->tree->setEnabled (true);
 
     for (int i = 0; i < int (mp_properties_pages.size ()); ++i) {
       mp_properties_pages [i]->select_entries (m_object_indexes [i]);
     }
 
+    mp_properties_pages [m_index]->set_change_all (mp_ui->apply_to_all_cbx->isChecked ());
     mp_properties_pages [m_index]->update ();
 
   }
+
+  update_buttons ();
 }
 
 void 
@@ -584,12 +630,8 @@ BEGIN_PROTECTED
     return;
   }
 
-  if (! mp_properties_pages [m_index]->readonly ()) {
-    db::Transaction t (mp_manager, tl::to_string (QObject::tr ("Apply changes")), m_transaction_id);
-    mp_properties_pages [m_index]->apply (true);
-    if (! t.is_empty ()) {
-      m_transaction_id = t.id ();
-    }
+  if (! finish_changes ()) {
+    return;
   }
 
   //  advance the current entry
@@ -633,12 +675,8 @@ BEGIN_PROTECTED
     return;
   }
 
-  if (! mp_properties_pages [m_index]->readonly ()) {
-    db::Transaction t (mp_manager, tl::to_string (QObject::tr ("Apply changes")), m_transaction_id);
-    mp_properties_pages [m_index]->apply (true);
-    if (! t.is_empty ()) {
-      m_transaction_id = t.id ();
-    }
+  if (! finish_changes ()) {
+    return;
   }
 
   //  advance the current entry
@@ -717,44 +755,143 @@ PropertiesDialog::any_prev () const
   return (index >= 0);
 }
 
+bool
+PropertiesDialog::apply_changes (bool final)
+{
+  if (m_applying) {
+    return false;
+  }
+  if (m_index < 0 || m_index >= int (mp_properties_pages.size ()) || mp_properties_pages [m_index]->readonly ()) {
+    return true;
+  }
+
+  auto page = mp_properties_pages [m_index];
+  const bool guarded = mp_manager && db::EditGuard::attached (mp_manager);
+  auto snapshot = [this] (bool needed) {
+    std::vector<std::function<bool ()> > restore;
+    if (needed) {
+      for (auto p : mp_properties_pages) {
+        if (auto selection = dynamic_cast<lay::PropertiesPageSelection *> (p)) {
+          restore.push_back (selection->save_selection ());
+        }
+      }
+    }
+    return restore;
+  };
+
+  bool rejected = false;
+  std::exception_ptr error;
+  {
+    QScopedValueRollback<bool> applying (m_applying, true);
+    auto before = snapshot (guarded);
+    db::Transaction t (mp_manager, tl::to_string (QObject::tr ("Apply changes")), m_transaction_id);
+    try {
+      if (! final && mp_ui->apply_to_all_cbx->isChecked () && page->can_apply_to_all ()) {
+        page->apply_to_all (mp_ui->relative_cbx->isChecked (), false);
+      } else {
+        page->apply (final);
+      }
+    } catch (...) {
+      error = std::current_exception ();
+    }
+
+    const bool changed = mp_manager && mp_manager->transacting () && ! t.is_empty ();
+    // A successful guard may also clear selection when it replaces derived fill.
+    auto after = snapshot (guarded && changed);
+    mp_tree_model->selection_replaced = false;
+    if (mp_manager) {
+      t.close ();
+    }
+    if (changed) {
+      rejected = mp_manager->transaction_id_for_undo () != t.id ();
+      if (! rejected) {
+        m_transaction_id = mp_manager->join_undo (m_transaction_id, t.id ());
+      }
+      if (guarded && (rejected || mp_tree_model->selection_replaced || mp_editables->selection_size () != m_objects)) {
+        bool complete = true;
+        try {
+          for (auto &restore : rejected ? before : after) {
+            if (! restore ()) {
+              complete = false;
+              break;
+            }
+          }
+        } catch (...) {
+          complete = false;
+        }
+        if (! complete) {
+          // No safe identity after rollback. Never repaint or edit a guess.
+          disconnect ();
+          mp_editables->clear_selection ();
+          QDialog::reject ();
+          return false;
+        }
+        // Synchronous listeners can invalidate the freshly rebound pages,
+        // even when the replacement has the same number of objects.
+        mp_tree_model->selection_replaced = false;
+        mp_editables->signal_selection_changed ();
+        if (mp_tree_model->selection_replaced) {
+          m_transaction_id = 0;
+          disconnect ();
+          QDialog::reject ();
+          return false;
+        }
+      }
+    }
+    if (rejected || ! error) {
+      page->update ();
+    }
+  }
+  mp_tree_model->emit_data_changed ();
+  if (error) {
+    std::rethrow_exception (error);
+  }
+  return ! rejected;
+}
+
+bool
+PropertiesDialog::finish_changes ()
+{
+  if (! m_applying && m_index >= 0 && m_index < int (mp_properties_pages.size ()) && ! mp_properties_pages [m_index]->readonly ()) {
+
+    auto page = mp_properties_pages [m_index];
+
+    //  The button can be faster than the judgement of the last key. The page shows the reason.
+    page->judge ();
+    if (! page->usable ()) {
+      return false;
+    }
+
+    //  The final step is for the current object only. What was just typed is meant for all.
+    if (page->has_typed () && mp_ui->apply_to_all_cbx->isChecked () && page->can_apply_to_all ()) {
+      if (! apply_changes (false) || mp_properties_pages.empty ()) {
+        return false;
+      }
+    }
+
+  }
+
+  return apply_changes (true);
+}
+
 void
 PropertiesDialog::properties_edited ()
 {
 BEGIN_PROTECTED
-
-  if (m_index < 0 || m_index >= int (mp_properties_pages.size ())) {
-    return;
-  }
-
-  db::Transaction t (mp_manager, tl::to_string (QObject::tr ("Apply changes")), m_transaction_id);
-
   try {
-
-    if (mp_ui->apply_to_all_cbx->isChecked () && mp_properties_pages [m_index]->can_apply_to_all ()) {
-      mp_properties_pages [m_index]->apply_to_all (mp_ui->relative_cbx->isChecked (), false);
-    } else {
-      mp_properties_pages [m_index]->apply (false);
-    }
-    mp_properties_pages [m_index]->update ();
-
+    apply_changes (false);
   } catch (tl::Exception &) {
-    //  we assume the page somehow indicates the error and does not apply the values
+    // The page indicates incomplete input until the user finishes editing.
   }
-
-  //  remember transaction ID for undo on "Cancel" unless nothing happened
-  if (! t.is_empty ()) {
-    m_transaction_id = t.id ();
-  }
-
-  //  updates cell names in instances for example
-  mp_tree_model->emit_data_changed ();
-
 END_PROTECTED
 }
 
 void 
 PropertiesDialog::cancel_pressed ()
 {
+  // Stop selection-backed paint and focus callbacks before undo invalidates them.
+  disconnect ();
+
   //  undo whatever we've done so far
   if (m_transaction_id > 0) {
 
@@ -769,8 +906,6 @@ PropertiesDialog::cancel_pressed ()
   }
 
   store_config ();
-  //  make sure that the property pages are no longer used ..
-  disconnect ();
   //  close the dialog
   done (0);
 }
@@ -780,17 +915,8 @@ PropertiesDialog::ok_pressed ()
 {
 BEGIN_PROTECTED
 
-  if (m_index >= 0 && m_index < int (mp_properties_pages.size ()) && ! mp_properties_pages [m_index]->readonly ()) {
-
-    db::Transaction t (mp_manager, tl::to_string (QObject::tr ("Apply changes")), m_transaction_id);
-
-    mp_properties_pages [m_index]->apply (true);
-    mp_properties_pages [m_index]->update ();
-
-    if (! t.is_empty ()) {
-      m_transaction_id = t.id ();
-    }
-
+  if (! finish_changes ()) {
+    return;
   }
 
   store_config ();

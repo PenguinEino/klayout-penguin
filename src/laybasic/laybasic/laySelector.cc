@@ -24,6 +24,7 @@
 
 #include "laySelector.h"
 #include "layRubberBox.h"
+#include "layMove.h"
 #include "layLayoutViewBase.h"
 #include "tlLog.h"
 #include "tlException.h"
@@ -162,7 +163,8 @@ SelectionService::mouse_move_event (const db::DPoint &p, unsigned int buttons, b
     if (mp_box) {
       m_p2 = p;
       mp_box->set_points (m_p1, m_p2);
-    } else if (m_mouse_in_window && mp_view->transient_selection_mode ()) {
+    } else if (m_mouse_in_window && mp_view->transient_selection_mode () &&
+               ! (mp_view->is_selection_mode () && mp_view->move_service () && mp_view->move_service ()->dragging ())) {
       m_hover_wait = true;
 #if defined(HAVE_QT)
       m_timer.start ();
@@ -202,6 +204,10 @@ SelectionService::mouse_press_event (const db::DPoint &p, unsigned int buttons, 
     reset_box ();
 
     if ((buttons & lay::LeftButton) != 0) {
+      //  a drag of a selected object moves the selection, unless in Move mode, which gets here after trying itself
+      if (mp_view->is_selection_mode () && mp_view->move_service () && mp_view->move_service ()->start_drag (p, buttons)) {
+        return true;
+      }
       mp_view->stop_redraw (); // TODO: how to restart if selection is aborted?
       begin (p);
       return true;

@@ -80,6 +80,7 @@ static const std::string cfg_transient_sel_halo ("transient-sel-halo");
 static const std::string cfg_transient_sel_dither_pattern ("transient-sel-dither-pattern");
 static const std::string cfg_transient_sel_line_style ("transient-sel-line-style");
 static const std::string cfg_sel_transient_mode ("sel-transient-mode");
+static const std::string cfg_sel_drag_move ("sel-drag-move");
 static const std::string cfg_sel_inside_pcells_mode ("sel-inside-pcells-mode");
 
 static const std::string cfg_tracking_cursor_color ("tracking-cursor-color");
@@ -105,6 +106,7 @@ static const std::string cfg_show_properties ("show-properties");
 static const std::string cfg_apply_text_trans ("apply-text-trans");
 static const std::string cfg_apply_text_trans_mode ("apply-text-trans-mode");
 static const std::string cfg_global_trans ("global-trans");
+static const std::string cfg_display_history_limit ("display-history-limit");
 static const std::string cfg_no_stipple ("no-stipple");
 static const std::string cfg_stipple_offset ("stipple-offset");
 static const std::string cfg_default_text_size ("default-text-size");

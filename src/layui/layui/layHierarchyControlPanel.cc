@@ -42,6 +42,7 @@
 #include <QVBoxLayout>
 
 #include "dbClipboard.h"
+#include "dbEditGuard.h"
 #include "dbClipboardData.h"
 #include "layBusy.h"
 #include "layHierarchyControlPanel.h"
@@ -854,8 +855,24 @@ HierarchyControlPanel::display_string (int n) const
 }
 
 void
+HierarchyControlPanel::transaction_finished (db::Manager *manager)
+{
+  if (manager == mp_view->manager ()) {
+    db::EditGuard::transaction_finished_event ().remove (this, &HierarchyControlPanel::transaction_finished);
+    update_required ();
+  }
+}
+
+void
 HierarchyControlPanel::do_update_content (int cv_index)
 {
+  // A guarded instance paste keeps its transaction open across GUI events.
+  // Wait for the final hierarchy before resetting the model in any view.
+  if (mp_view->transacting () && db::EditGuard::attached (mp_view->manager ())) {
+    db::EditGuard::transaction_finished_event ().add (this, &HierarchyControlPanel::transaction_finished);
+    return;
+  }
+
   //  close the search box since we will modify the model
   if (m_search_index >= 0 && m_search_index < int (mp_cell_lists.size ())) {
     lay::CellTreeModel *search_model = dynamic_cast<lay::CellTreeModel *> (mp_cell_lists [m_search_index]->model ());

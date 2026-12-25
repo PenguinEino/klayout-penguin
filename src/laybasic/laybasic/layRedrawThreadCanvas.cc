@@ -323,25 +323,23 @@ BitmapRedrawThreadCanvas::prepare (unsigned int nlayers, unsigned int width, uns
 void 
 BitmapRedrawThreadCanvas::set_plane (unsigned int n, const lay::CanvasPlane *plane)
 { 
-  lock ();
+  tl::MutexLocker locker (&mutex ());
   if (n < mp_plane_buffers.size ()) {
     const lay::Bitmap *bitmap = dynamic_cast<const lay::Bitmap *> (plane);
     tl_assert (bitmap != 0);
     *(mp_plane_buffers [n]) = *bitmap; 
   }
-  unlock ();
 }
 
 void 
 BitmapRedrawThreadCanvas::set_drawing_plane (unsigned int d, unsigned int n, const lay::CanvasPlane *plane)
 { 
-  lock ();
+  tl::MutexLocker locker (&mutex ());
   if (d < mp_drawing_plane_buffers.size () && n < mp_drawing_plane_buffers [d].size ()) {
     const lay::Bitmap *bitmap = dynamic_cast<const lay::Bitmap *> (plane);
     tl_assert (bitmap != 0);
     *(mp_drawing_plane_buffers [d][n]) = *bitmap; 
   }
-  unlock ();
 }
 
 void 
@@ -370,25 +368,23 @@ BitmapRedrawThreadCanvas::create_drawing_plane ()
 void 
 BitmapRedrawThreadCanvas::initialize_plane (lay::CanvasPlane *plane, unsigned int n)
 {
-  lock ();
+  tl::MutexLocker locker (&mutex ());
   if (n < mp_plane_buffers.size ()) {
     lay::Bitmap *bitmap = dynamic_cast<lay::Bitmap *> (plane);
     tl_assert (bitmap != 0);
     *bitmap = *(mp_plane_buffers [n]);
   }
-  unlock ();
 }
 
 void 
 BitmapRedrawThreadCanvas::initialize_plane (lay::CanvasPlane *plane, unsigned int d, unsigned int n)
 {
-  lock ();
+  tl::MutexLocker locker (&mutex ());
   if (d < mp_drawing_plane_buffers.size () && n < mp_drawing_plane_buffers [d].size ()) {
     lay::Bitmap *bitmap = dynamic_cast<lay::Bitmap *> (plane);
     tl_assert (bitmap != 0);
     *bitmap = *(mp_drawing_plane_buffers [d][n]);
   }
-  unlock ();
 }
 
 void

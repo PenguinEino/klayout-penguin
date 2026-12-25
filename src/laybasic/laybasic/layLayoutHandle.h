@@ -32,6 +32,7 @@
 #  include "tlFileSystemWatcher.h"
 #endif
 
+#include <atomic>
 #include <string>
 #include <vector>
 #include <map>
@@ -281,6 +282,7 @@ public:
    *  This handler is attached to a layout changed event and will invalidate the handle.
    */
   void layout_changed ();
+  void history_result (bool retained);
 
 #if defined(HAVE_QT)
   /**
@@ -301,7 +303,11 @@ public:
 
 private:
   db::Layout *mp_layout;
-  int m_ref_count;
+  //  The redraw thread drops its cell views when a drawing is finished, while
+  //  the user interface copies them. The size stays that of an int, for the
+  //  libraries which are not rebuilt.
+  std::atomic<int> m_ref_count;
+  static_assert (sizeof (std::atomic<int>) == sizeof (int), "Class layout of the stock libraries");
   std::string m_name;
   std::string m_filename;
   bool m_dirty;

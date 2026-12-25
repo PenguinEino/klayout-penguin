@@ -39,6 +39,7 @@ std::string cfg_edit_text_string ("edit-text-string");
 std::string cfg_edit_text_size ("edit-text-size");
 std::string cfg_edit_text_halign ("edit-text-halign");
 std::string cfg_edit_text_valign ("edit-text-valign");
+std::string cfg_edit_path_keep_width ("edit-path-keep-width");
 std::string cfg_edit_path_width ("edit-path-width");
 std::string cfg_edit_path_ext_type ("edit-path-ext-type");
 std::string cfg_edit_path_ext_var_begin ("edit-path-ext-var-begin");

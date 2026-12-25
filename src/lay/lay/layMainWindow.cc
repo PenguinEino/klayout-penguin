@@ -59,6 +59,9 @@
 #include "tlUri.h"
 #include "dbMemStatistics.h"
 #include "dbManager.h"
+#include "dbEditGuard.h"
+#include "layEditorServiceBase.h"
+#include "layMove.h"
 #include "dbStream.h"
 #include "dbSaveLayoutOptions.h"
 #include "dbClipboard.h"
@@ -67,6 +70,7 @@
 #include "dbStatic.h"
 #include "dbInit.h"
 #include "edtConfig.h"
+#include "edtService.h"
 #include "laySession.h"
 #include "layApplication.h"
 #include "layVersion.h"
@@ -209,6 +213,7 @@ MainWindow::MainWindow (QApplication *app, const char *name, bool undo_enabled)
   mp_setup_form = new SettingsForm (0, dispatcher (), "setup_form"),
 
   db::LibraryManager::instance ().changed_event.add (this, &MainWindow::libraries_changed);
+  db::EditGuard::transaction_interrupted_event ().add (this, &MainWindow::transaction_interrupted);
 
   init_menu ();
 
@@ -899,6 +904,11 @@ MainWindow::message (const std::string &s, int ms, int priority)
     }
 
     m_messages[priority] = s;
+
+    //  a refusal has a priority. Whoever covers the message can see that a new one came.
+    if (priority > 0) {
+      mp_msg_label->setProperty ("refusals", mp_msg_label->property ("refusals").toInt () + 1);
+    }
 
     if (ms >= 0) {
       m_message_timer_priority = priority;
@@ -1711,6 +1721,9 @@ MainWindow::select_mode (int m)
       }
     }
 
+    //  Undo depends on the mode. Its key must work without waiting for the timer.
+    update_action_states ();
+
   }
 }
 
@@ -1722,14 +1735,108 @@ MainWindow::cm_reset_window_state ()
 }
 
 void
+MainWindow::replay_history (bool undo, int steps)
+{
+  auto cancel_views = [this] () {
+    for (auto vp : mp_views) {
+      vp->view ()->clear_selection ();
+      vp->view ()->cancel ();
+    }
+  };
+
+  // An unchanged cursor means the guard refused this step. Do not clear
+  // selection on refusal, or keep retrying it from the history list.
+  bool pending_cancel = db::EditGuard::attached (&m_manager);
+  if (! pending_cancel) {
+    cancel_views ();
+  }
+  auto next_id = [&] () {
+    return undo ? m_manager.transaction_id_for_undo () : m_manager.transaction_id_for_redo ();
+  };
+  while (steps-- > 0) {
+    auto id = next_id ();
+    if (undo) {
+      m_manager.undo ();
+    } else {
+      m_manager.redo ();
+    }
+    if (next_id () == id) {
+      break;
+    }
+    if (pending_cancel) {
+      cancel_views ();
+      pending_cancel = false;
+    }
+  }
+
+  for (auto vp : mp_views) {
+    vp->view ()->restore_current_layer ();
+  }
+
+  //  The timer comes up to 200 ms later. Until then the key of a disabled
+  //  item is lost, e.g. Redo right after Undo.
+  update_action_states ();
+}
+
+//  The tools that take back a drawing step by step
+static bool
+draws_in_steps (lay::LayoutView *view)
+{
+  return view && (view->mode_name () == "path" || view->mode_name () == "polygon" || view->mode_name () == "box");
+}
+
+//  The service whose unfinished drawing Undo and Redo belong to
+static edt::Service *
+drawing_service (lay::LayoutView *view)
+{
+  auto service = draws_in_steps (view) ? dynamic_cast<edt::Service *> (view->canvas ()->active_service ()) : 0;
+  return service && service->is_drawing () && view->is_editable () ? service : 0;
+}
+
+//  A ruler, Move or Partial which is under way
+static bool
+dragging (lay::LayoutView *view)
+{
+  if (view->move_service () && view->move_service ()->dragging ()) {
+    return true;
+  }
+  for (auto r = view->canvas ()->begin_mouse_receivers (); r != view->canvas ()->end_mouse_receivers (); ++r) {
+    if (dynamic_cast<ant::Service *> (*r)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void
 MainWindow::cm_undo ()
 {
+  auto move = current_view () ? current_view ()->move_service () : 0;
+  if (move && move->deferred_paste ()) {
+    current_view ()->cancel_esc ();
+    return;
+  }
+  if (move && m_manager.transacting () && move->pending_paste ()) {
+    cancel ();
+    return;
+  }
+
+  //  While something is drawn, Undo takes back its last point like Backspace.
+  //  It must not reach the layout as it was before the drawing.
+  if (auto service = drawing_service (current_view ())) {
+    service->undo_step ();
+    update_action_states ();
+    return;
+  }
+
+  //  The same for a drag. It has no steps, so it ends as a whole.
+  if (current_view () && dragging (current_view ())) {
+    current_view ()->cancel_edits ();
+    return;
+  }
+
   if (current_view () && m_manager.available_undo ().first) {
-    for (std::vector <lay::LayoutViewWidget *>::iterator vp = mp_views.begin (); vp != mp_views.end (); ++vp) {
-      (*vp)->view ()->clear_selection ();
-      (*vp)->view ()->cancel ();
-    }
-    m_manager.undo ();
+    replay_history (true, 1);
   }
 }
 
@@ -1742,13 +1849,7 @@ MainWindow::cm_undo_list ()
 
     int steps = 0;
     if (dialog->exec (steps)) {
-      for (std::vector <lay::LayoutViewWidget *>::iterator vp = mp_views.begin (); vp != mp_views.end (); ++vp) {
-        (*vp)->view ()->clear_selection ();
-        (*vp)->view ()->cancel ();
-      }
-      while (steps-- > 0) {
-        m_manager.undo ();
-      }
+      replay_history (true, steps);
     }
 
   }
@@ -1757,12 +1858,20 @@ MainWindow::cm_undo_list ()
 void
 MainWindow::cm_redo ()
 {
+  if (current_view () && current_view ()->move_service () && current_view ()->move_service ()->deferred_paste ()) {
+    return;
+  }
+  //  Never ends an unfinished drawing or drag for a change of the layout
+  if (auto service = drawing_service (current_view ())) {
+    service->redo_step ();
+    update_action_states ();
+    return;
+  }
+  if (current_view () && dragging (current_view ())) {
+    return;
+  }
   if (current_view () && m_manager.available_redo ().first) {
-    for (std::vector <lay::LayoutViewWidget *>::iterator vp = mp_views.begin (); vp != mp_views.end (); ++vp) {
-      (*vp)->view ()->clear_selection ();
-      (*vp)->view ()->cancel ();
-    }
-    m_manager.redo ();
+    replay_history (false, 1);
   }
 }
 
@@ -1775,13 +1884,7 @@ MainWindow::cm_redo_list ()
 
     int steps = 0;
     if (dialog->exec (steps)) {
-      for (std::vector <lay::LayoutViewWidget *>::iterator vp = mp_views.begin (); vp != mp_views.end (); ++vp) {
-        (*vp)->view ()->clear_selection ();
-        (*vp)->view ()->cancel ();
-      }
-      while (steps-- > 0) {
-        m_manager.redo ();
-      }
+      replay_history (false, steps);
     }
 
   }
@@ -1902,18 +2005,25 @@ MainWindow::update_action_states ()
 {
   try {
 
+    auto move = current_view () ? current_view ()->move_service () : 0;
+    bool deferred = move && move->deferred_paste ();
     if (menu ()->is_valid ("edit_menu.undo")) {
 
       Action *undo_action = menu ()->action ("edit_menu.undo");
 
       std::string undo_txt (tl::to_string (QObject::tr ("&Undo")));
       bool undo_enable = false;
-      if (current_view () && m_manager.available_undo ().first) {
+      if (! deferred && current_view () && m_manager.available_undo ().first) {
         undo_txt += " - " + m_manager.available_undo ().second;
         undo_enable = true;
       }
       undo_action->set_title (undo_txt);
-      undo_action->set_enabled (undo_enable && edits_enabled ());
+      // Undo cancels a placement even when it has no transaction yet.
+      bool placing = move && move->pending_paste ();
+      //  The first path of an empty layout can also be taken back while it is drawn.
+      //  A drag and a ruler can be cancelled in the same way.
+      bool drawing = draws_in_steps (current_view ()) || (current_view () && dragging (current_view ()));
+      undo_action->set_enabled ((placing || drawing || undo_enable) && edits_enabled ());
 
       if (menu ()->is_valid ("edit_menu.undo_list")) {
         Action *undo_list_action = menu ()->action ("edit_menu.undo_list");
@@ -1928,12 +2038,13 @@ MainWindow::update_action_states ()
 
       std::string redo_txt (tl::to_string (QObject::tr ("&Redo")));
       bool redo_enable = false;
-      if (current_view () && m_manager.available_redo ().first) {
+      if (! deferred && current_view () && m_manager.available_redo ().first) {
         redo_txt += " - " + m_manager.available_redo ().second;
         redo_enable = true;
       }
       redo_action->set_title (redo_txt);
-      redo_action->set_enabled (redo_enable && edits_enabled ());
+      auto service = drawing_service (current_view ());
+      redo_action->set_enabled (((service && service->can_redo_step ()) || redo_enable) && edits_enabled ());
 
       if (menu ()->is_valid ("edit_menu.redo_list")) {
         Action *redo_list_action = menu ()->action ("edit_menu.redo_list");
@@ -1942,9 +2053,10 @@ MainWindow::update_action_states ()
 
     }
 
-    if (menu ()->is_valid ("edit_menu.paste")) {
-      Action *paste_action = menu ()->action ("edit_menu.paste");
-      paste_action->set_enabled (! db::Clipboard::instance ().empty () && edits_enabled ());
+    for (const char *paste : { "edit_menu.paste", "edit_menu.paste_in_place" }) {
+      if (menu ()->is_valid (paste)) {
+        menu ()->action (paste)->set_enabled (! db::Clipboard::instance ().empty () && edits_enabled ());
+      }
     }
 
     if (menu ()->is_valid ("zoom_menu.next_display_state")) {
@@ -1992,8 +2104,69 @@ MainWindow::cm_cancel ()
  *  @brief Commits any operations, cancels any pending edit operations and clears the selection.
  */
 void
+MainWindow::cancel_pending_paste ()
+{
+  // A paste being dragged in a protected view owns the open transaction.
+  // Roll it back before the exception-recovery path can publish it.
+  if (m_manager.transacting ()) {
+    for (auto widget : mp_views) {
+      auto move = widget->view ()->move_service ();
+      if (move && move->pending_paste () && ! move->deferred_paste ()) {
+        move->cancel_transaction ();
+        break;
+      }
+    }
+  }
+}
+
+void
+MainWindow::cancel_placement ()
+{
+  //  The copy of a cell is in the layout while it is held at the pointer, in an open
+  //  transaction. A file must not contain it before it is placed, a new view cannot
+  //  be built, and another edit would place it. Do the same as Esc first.
+  if (m_manager.transacting ()) {
+    for (auto widget : mp_views) {
+      auto move = widget->view ()->move_service ();
+      if (move && move->pending_paste () && ! move->deferred_paste ()) {
+        widget->view ()->cancel_esc ();
+        break;
+      }
+    }
+  }
+}
+
+void
+MainWindow::transaction_interrupted (db::Manager *manager)
+{
+  //  e.g. a layer is hidden in the layer panel meanwhile
+  if (manager == &m_manager) {
+    cancel_placement ();
+  }
+}
+
+void
+MainWindow::rollback_transaction ()
+{
+  if (! m_manager.transacting ()) {
+    return;
+  }
+
+  cancel_pending_paste ();
+  if (m_manager.transacting ()) {
+    m_manager.cancel ();
+  }
+
+  for (auto widget : mp_views) {
+    widget->view ()->cancel ();
+  }
+}
+
+void
 MainWindow::cancel ()
 {
+  cancel_pending_paste ();
+
   //  if any transaction is pending (this may happen when an operation threw an exception)
   //  close transactions.
   if (m_manager.transacting ()) {
@@ -2243,6 +2416,8 @@ MainWindow::cm_screenshot_to_clipboard ()
 void
 MainWindow::cm_save_current_cell_as ()
 {
+  cancel_placement ();
+
   if (current_view ()) {
 
     int cv_index = current_view ()->active_cellview_index ();
@@ -2330,6 +2505,8 @@ get_save_options_from_cv (const lay::CellView &cv)
 void
 MainWindow::do_save (bool as)
 {
+  cancel_placement ();
+
   if (current_view ()) {
 
     std::vector<int> cv_indexes;
@@ -2399,6 +2576,8 @@ MainWindow::do_save (bool as)
 void
 MainWindow::cm_save_all ()
 {
+  cancel_placement ();
+
   for (int view_index = 0; view_index < int (views ()); ++view_index) {
 
     for (unsigned int cv_index = 0; cv_index < view (view_index)->cellviews (); ++cv_index) {
@@ -2525,6 +2704,8 @@ MainWindow::cm_open ()
 void
 MainWindow::cm_pull_in ()
 {
+  cancel_placement ();
+
   std::vector <std::string> names;
   lay::LayoutHandle::get_names (names);
 
@@ -2660,6 +2841,8 @@ MainWindow::cm_clone ()
 void
 MainWindow::clone_current_view ()
 {
+  cancel_placement ();
+
   lay::LayoutViewWidget *view_widget = 0;
   lay::LayoutView *curr = current_view ();
   if (! curr) {
@@ -3483,6 +3666,8 @@ MainWindow::open (int mode)
 void
 MainWindow::reload_layout (unsigned int cv_index)
 {
+  cancel_placement ();
+
   lay::LayoutView *view = current_view ();
 
   if (view && view->cellviews () > cv_index) {
@@ -3525,6 +3710,8 @@ MainWindow::add_view (lay::LayoutViewWidget *view)
 int
 MainWindow::do_create_view ()
 {
+  cancel_placement ();
+
   //  create a new view
   lay::LayoutViewWidget *view_widget = new lay::LayoutViewWidget (&m_manager, lay::ApplicationBase::instance ()->is_editable (), dispatcher (), mp_view_stack);
   add_view (view_widget);
@@ -3581,6 +3768,8 @@ MainWindow::create_view ()
 lay::CellViewRef
 MainWindow::create_or_load_layout (const std::string *filename, const db::LoadLayoutOptions *options, const std::string &technology, int mode)
 {
+  cancel_placement ();
+
   lay::LayoutView *vw = 0;
 
   if (! current_view ()) {
@@ -4645,6 +4834,7 @@ public:
     menu_entries.push_back (lay::menu_item ("cm_reset_window_state", "reset_window_state", at, tl::to_string (QObject::tr ("Restore Window")))),
     menu_entries.push_back (lay::separator ("selection_group", at));
     menu_entries.push_back (lay::config_menu_item ("transient_selection", at, tl::to_string (QObject::tr ("Highlight Object Under Mouse")), cfg_sel_transient_mode, "?"));
+    menu_entries.push_back (lay::config_menu_item ("drag_selection:edit_mode", at, tl::to_string (QObject::tr ("Drag Selected Objects to Move")), cfg_sel_drag_move, "?"));
     menu_entries.push_back (lay::config_menu_item ("mouse_tracking", at, tl::to_string (QObject::tr ("Mouse Tracking")), cfg_tracking_cursor_enabled, "?"));
     menu_entries.push_back (lay::config_menu_item ("crosshair_cursor", at, tl::to_string (QObject::tr ("Crosshair Cursor")), cfg_crosshair_cursor_enabled, "?"));
 

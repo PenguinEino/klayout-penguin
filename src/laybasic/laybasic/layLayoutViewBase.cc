@@ -54,6 +54,7 @@
 #include "dbLayout.h"
 #include "dbLayoutUtils.h"
 #include "dbManager.h"
+#include "dbEditGuard.h"
 #include "dbLibrary.h"
 #include "rdb.h"
 #include "dbLayoutToNetlist.h"
@@ -498,9 +499,14 @@ LayoutViewBase::shutdown ()
   stop ();
 }
 
+//  The layers used last per view, latest first. This is not a member, because
+//  the stock layview library is built against the original class layout.
+static std::map<const LayoutViewBase *, std::list<lay::ParsedLayerSource> > s_recent_layers;
+
 LayoutViewBase::~LayoutViewBase ()
 {
   shutdown ();
+  s_recent_layers.erase (this);
 
   //  because LayoutViewBase and LayoutCanvas both control lifetimes of
   //  ruler objects for example, it is safer to explicitly delete the
@@ -3827,6 +3833,16 @@ LayoutViewBase::store_state ()
     m_display_states.erase (m_display_states.begin () + m_display_state_ptr + 1, m_display_states.end ());
   }
 
+#if defined(Q_OS_MACOS)
+  //  Each display state retains the cell views. Bound navigation history
+  //  independently of edit undo, even during long sessions of short gestures.
+  int limit = 128;
+  config_get (cfg_display_history_limit, limit);
+  if (limit > 0 && m_display_states.size () >= size_t (limit)) {
+    m_display_states.erase (m_display_states.begin (), m_display_states.end () - (limit - 1));
+  }
+#endif
+
   //  save the state
   DisplayState state (box (), get_min_hier_levels (), get_max_hier_levels (), m_cellviews);
   m_display_states.push_back (state);
@@ -4186,6 +4202,10 @@ LayoutViewBase::redraw ()
 void
 LayoutViewBase::transform (const db::DCplxTrans &tr)
 {
+  if (mp_move_service && mp_move_service->guarded_paste ()) {
+    mp_move_service->finish_paste (0, &tr);
+    return;
+  }
   //  NOTE: we call "finish_edits" rather than "cancel_edits" because
   //  "move by" while "duplicate interactive" relies on keeping the
   //  pasted shapes from the previous transaction. So we must not roll back.
@@ -4520,6 +4540,15 @@ LayoutViewBase::set_view_ops ()
 
   bool animated = false;
 
+  //  the layer focus blends the other layers towards the background without touching their properties
+  const unsigned int focus_percent = mp_canvas->layer_focus_percent ();
+  const uint32_t focus_w = (focus_percent * 256 + 50) / 100, focus_v = 256 - focus_w;
+  const tl::color_t focus_bg = mp_canvas->background_color ().rgb ();
+  auto unfocus = [=] (tl::color_t c) -> tl::color_t {
+    return (c & 0xff000000) | ((((c & 0xff00ff) * focus_v + (focus_bg & 0xff00ff) * focus_w) >> 8) & 0xff00ff)
+                            | ((((c & 0x00ff00) * focus_v + (focus_bg & 0x00ff00) * focus_w) >> 8) & 0x00ff00);
+  };
+
   for (int ctx = 0; ctx < 3; ++ctx) { // 0 (context), 1 (child), 2 (current)
 
     unsigned int ilayer = 0;
@@ -4556,7 +4585,13 @@ LayoutViewBase::set_view_ops ()
 
       }
 
-      if (l->visible (true /*real*/) && animate_visible) {
+      bool in_focus = true;
+      if (focus_percent > 0) {
+        const lay::ParsedLayerSource &source = l->source (true /*real*/);
+        in_focus = mp_canvas->layer_focus ().count (std::make_pair (source.layer (), source.datatype ())) > 0;
+      }
+
+      if (l->visible (true /*real*/) && animate_visible && (in_focus || focus_percent < 100)) {
 
         lay::ViewOp::Mode mode = lay::ViewOp::Copy;
         if (l->transparent (true /*real*/)) {
@@ -4620,6 +4655,12 @@ LayoutViewBase::set_view_ops ()
             text_color = frame_color;
           }
 
+        }
+
+        if (! in_focus) {
+          fill_color = unfocus (fill_color);
+          frame_color = unfocus (frame_color);
+          text_color = unfocus (text_color);
         }
 
         //  fill 
@@ -4861,6 +4902,21 @@ LayoutViewBase::ctx_color (tl::Color c)
     m_ctx_color = c;
     update_content ();
   }
+}
+
+void
+LayoutViewBase::set_layer_focus (const std::set<std::pair<int, int> > &layers, unsigned int percent)
+{
+  if (mp_canvas->set_layer_focus (layers, std::min (percent, 100u))) {
+    //  only the composition of the layer bitmaps changes
+    set_view_ops ();
+  }
+}
+
+unsigned int
+LayoutViewBase::layer_focus () const
+{
+  return mp_canvas->layer_focus_percent ();
 }
 
 void
@@ -5638,12 +5694,32 @@ LayoutViewBase::do_paste ()
   //  .. nothing yet ..
 }
 
+static std::unique_ptr<DeferredPaste>
+prepare_paste (LayoutViewBase *view, bool interactive)
+{
+  if (view->is_editable () && view->manager () && ! view->manager ()->transacting () &&
+      db::EditGuard::attached (view->manager ()) && ! db::Clipboard::instance ().empty ()) {
+    auto provider = view->get_plugin<PasteProvider> ();
+    if (provider) {
+      return provider->prepare_paste (interactive);
+    }
+  }
+  return std::unique_ptr<DeferredPaste> ();
+}
+
 void
 LayoutViewBase::paste ()
 {
-  clear_selection ();
+  if (SelectionPreflight::veto (*this, SelectionPreflight::Paste)) {
+    return;
+  }
+  if (auto paste = prepare_paste (this, false)) {
+    if (! paste->commit (0, 0)) {
+      return;
+    }
+  } else {
+    clear_selection ();
 
-  {
     db::Transaction trans (manager (), tl::to_string (tr ("Paste")));
 
     //  let the receivers sort out who is pasting what ..
@@ -5669,18 +5745,42 @@ LayoutViewBase::paste ()
 void
 LayoutViewBase::paste_interactive (bool transient_mode)
 {
+  if (SelectionPreflight::veto (*this, SelectionPreflight::Paste)) {
+    return;
+  }
+  if (mp_move_service) {
+    mp_move_service->read_pointer ();
+    if (auto paste = prepare_paste (this, true)) {
+      // Keep real objects out of commands issued during the drag. Only
+      // a veto may restore the original selection captured by the plan.
+      clear_selection ();
+      mp_move_service->start_paste (std::move (paste), transient_mode);
+      if (mp_move_service->deferred_paste ()) {
+        switch_mode (-1);
+        mp_move_service->show_at_pointer ();
+      }
+      return;
+    }
+  }
   clear_selection ();
 
+  const bool guarded = db::EditGuard::attached (manager ());
   std::unique_ptr<db::Transaction> trans (new db::Transaction (manager (), tl::to_string (tr ("Paste and move"))));
 
+  //  cells and layers go to their panels like with "paste"
+  do_paste ();
   lay::Editables::paste ();
 
-  //  temporarily close the transaction and pass to the move service for appending it's own
-  //  operations.
-  trans->close ();
+  // In a guarded view the clipboard coordinates are provisional. Keep the
+  // paste and drag in the same transaction so that validation happens only
+  // at the destination. Esc and rejection must undo the new objects too.
+  if (! guarded) {
+    trans->close ();
+  }
 
   if (mp_move_service && mp_move_service->start_move (trans.release (), transient_mode)) {
     switch_mode (-1);  //  move mode
+    mp_move_service->show_at_pointer ();
   }
 }
 
@@ -5705,14 +5805,29 @@ LayoutViewBase::copy_view_objects ()
 void
 LayoutViewBase::cut ()
 {
+  try_cut_objects ();
+}
+
+bool
+LayoutViewBase::try_cut_objects ()
+{
   cancel_edits ();
-  if (! lay::Editables::has_selection ()) {
+  bool transient = ! lay::Editables::has_selection ();
+  if (transient) {
     //  try to use the transient selection for the real one
     lay::Editables::transient_to_selection ();
   }
 
+  if (SelectionPreflight::veto (*this, SelectionPreflight::Remove)) {
+    if (transient) {
+      clear_selection ();
+    }
+    return false;
+  }
+
   db::Transaction trans (manager (), tl::to_string (tr ("Cut")));
   lay::Editables::cut ();
+  return true;
 }
 
 void
@@ -5797,7 +5912,43 @@ LayoutViewBase::layer_snapshot () const
 void
 LayoutViewBase::current_layer_changed_slot (const lay::LayerPropertiesConstIterator &iter)
 {
+  if (! iter.is_null () && ! iter.at_end () && ! iter->has_children ()) {
+    lay::ParsedLayerSource source = iter->source (true /*real*/);
+    std::list<lay::ParsedLayerSource> &recent_layers = s_recent_layers [this];
+    recent_layers.remove (source);
+    recent_layers.push_front (source);
+    if (recent_layers.size () > 16) {
+      recent_layers.pop_back ();
+    }
+  }
+
   current_layer_changed_event (iter);
+}
+
+void
+LayoutViewBase::restore_current_layer ()
+{
+  auto r = s_recent_layers.find (this);
+  if (r == s_recent_layers.end ()) {
+    return;
+  }
+
+  //  a copy, because selecting the layer reorders the list
+  std::list<lay::ParsedLayerSource> recent (r->second);
+
+  lay::LayerPropertiesConstIterator current = this->current_layer ();
+  if (! current.is_null () && ! current.at_end () && current->source (true /*real*/) == recent.front ()) {
+    return;
+  }
+
+  for (auto source = recent.begin (); source != recent.end (); ++source) {
+    for (lay::LayerPropertiesConstIterator l = begin_layers (); ! l.at_end (); ++l) {
+      if (! l->has_children () && l->source (true /*real*/) == *source) {
+        set_current_layer (l);
+        return;
+      }
+    }
+  }
 }
 
 void

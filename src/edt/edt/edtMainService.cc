@@ -21,6 +21,8 @@
 */
 
 
+#include "dbEditGuard.h"
+#include "edtEditorHooks.h"
 #include "dbEdgeProcessor.h"
 #include "dbPolygonTools.h"
 #include "dbLibrary.h"
@@ -35,6 +37,7 @@
 #include "tlProgress.h"
 #include "edtPlugin.h"
 #include "edtMainService.h"
+#include "edtShapeService.h"
 #include "edtService.h"
 #include "edtInstService.h"
 #include "edtPolygonService.h"
@@ -58,6 +61,8 @@
 #  include <QFontInfo>
 #  include <QWidgetAction>
 #endif
+
+#include <algorithm>
 
 namespace edt
 {
@@ -1841,6 +1846,7 @@ MainService::boolean_op (int mode)
   std::vector<edt::Service *> edt_services = view ()->get_plugins <edt::Service> ();
 
   std::vector<db::Polygon> primary;
+  std::vector<db::Shape> sources;
 
   //  get (common) cellview index of the primary selection
   for (std::vector<edt::Service *>::const_iterator es = edt_services.begin (); es != edt_services.end (); ++es) {
@@ -1857,6 +1863,12 @@ MainService::boolean_op (int mode)
           throw tl::Exception (tl::to_string (tr ("Primary selection originates from different layers - cannot compute result in this case.")));
         }
         layer_index = int (s->layer ());
+
+        if (s->begin () != s->end () || s->cell_index () != view ()->cellview (cv_index).cell_index ()) {
+          view ()->message (tl::to_string (tr ("Open the selected shape's cell with Edit Cell before applying a Boolean operation.")), 10, 1);
+          return;
+        }
+        sources.push_back (s->shape ());
 
         primary.push_back (db::Polygon ());
         s->shape ().polygon (primary.back ());
@@ -1876,6 +1888,13 @@ MainService::boolean_op (int mode)
   const lay::CellView &cv = view ()->cellview (cv_index);
   double dbu_prim = cv->layout ().dbu ();
 
+  //  Layer indices are local to a layout. Never erase a stencil from
+  //  another layout or from a child shared by several placements.
+  auto in_target = [&] (const lay::ObjectInstPath &s) {
+    return int (s.cv_index ()) == cv_index && int (s.layer ()) == layer_index
+           && s.begin () == s.end () && s.cell_index () == cv.cell_index ();
+  };
+
   //  get the secondary selection
   for (std::vector<edt::Service *>::const_iterator es = edt_services.begin (); es != edt_services.end (); ++es) {
     for (EditableSelectionIterator s = (*es)->begin_selection (); ! s.at_end (); ++s) {
@@ -1883,6 +1902,10 @@ MainService::boolean_op (int mode)
       if (s->seq () > 0 && ! s->is_cell_inst () && (s->shape ().is_polygon () || s->shape ().is_path () || s->shape ().is_box ())) {
 
         double dbu_sec = view ()->cellview (s->cv_index ())->layout ().dbu ();
+
+        if (mode == db::BooleanOp::Or && in_target (*s)) {
+          sources.push_back (s->shape ());
+        }
 
         secondary.push_back (db::Polygon ());
         s->shape ().polygon (secondary.back ());
@@ -1905,18 +1928,72 @@ MainService::boolean_op (int mode)
     ep.boolean (primary, secondary, out, mode);
   }
 
+  //  Sample the original shapes before deletion. An isolated contour
+  //  projected from another layer has no target properties to inherit.
+  std::vector<db::properties_id_type> properties (out.size (), 0);
+  if (std::any_of (sources.begin (), sources.end (), [] (const db::Shape &s) { return s.prop_id () != 0; })) {
+    for (size_t i = 0; i < out.size (); ++i) {
+      properties[i] = merged_properties (ep, out[i], sources);
+    }
+  }
+
+  //  Same-layer secondary shapes are erased even when they contribute no properties.
+  auto removes = [&] (const lay::ObjectInstPath &s) {
+    return ! s.is_cell_inst () && in_target (s) && (s.shape ().is_polygon () || s.shape ().is_path () || s.shape ().is_box ());
+  };
+  auto insert_result = [&] (db::Shapes &target, size_t i) {
+    return properties[i] ? target.insert (db::PolygonWithProperties (out[i], properties[i])) : target.insert (out[i]);
+  };
+
+  if (manager () && manager ()->is_enabled () && ! manager ()->transacting () &&
+      ! manager ()->replaying () && db::EditGuard::attached (manager ())) {
+    try {
+      auto tech = cv->layout ().technology ();
+      auto hooks = EditorHooks::get_editor_hooks (tech ? tech->name () : std::string ());
+      auto h = hooks.begin ();
+      while (h != hooks.end () && ! wants_selection_boolean_veto (h.operator-> ())) {
+        ++h;
+      }
+      if (h != hooks.end ()) {
+        auto ref = view ()->cellview_ref (cv_index);
+        auto &target = cv.cell ()->shapes (layer_index);
+        std::vector<db::Shape> removed, added;
+        for (auto es : edt_services) {
+          for (auto s = es->begin_selection (); ! s.at_end (); ++s) {
+            if (removes (*s) && target.is_valid (s->shape ())) {
+              removed.push_back (s->shape ());
+            }
+          }
+        }
+        db::Shapes scratch (true);
+        for (size_t i = 0; i < out.size (); ++i) {
+          added.push_back (insert_result (scratch, i));
+        }
+        for (; h != hooks.end (); ++h) {
+          tl::shared_ptr<EditorHooks> hook (h.operator-> ());
+          if (veto_selection_boolean (hook.get (), ref, layer_index, removed, added)) {
+            return;
+          }
+        }
+      }
+    } catch (tl::CancelException &) {
+      //  An incomplete trial leaves validation to the transaction guard.
+    } catch (tl::Exception &ex) {
+      tl::error << ex.msg ();
+    } catch (std::exception &ex) {
+      tl::error << ex.what ();
+    }
+  }
+
   view ()->cancel_edits ();
   if (manager ()) {
     manager ()->transaction (tl::to_string (tr ("Boolean operation on selection")));
   }
 
-  //  Delete the current selection
-  //  NOTE: we delete only those shapes from the primary layer and keep shapes from other layers.
-  //  Let's see whether this heuristics is more accepted.
-
+  //  Delete only the selected shapes in the target cell and layer.
   for (std::vector<edt::Service *>::const_iterator es = edt_services.begin (); es != edt_services.end (); ++es) {
     for (EditableSelectionIterator s = (*es)->begin_selection (); ! s.at_end (); ++s) {
-      if (! s->is_cell_inst () && int (s->layer ()) == layer_index && (s->shape ().is_polygon () || s->shape ().is_path () || s->shape ().is_box ())) {
+      if (removes (*s)) {
         db::Cell &cell = view ()->cellview (s->cv_index ())->layout ().cell (s->cell_index ());
         if (cell.shapes (s->layer ()).is_valid (s->shape ())) {
           cell.shapes (s->layer ()).erase_shape (s->shape ());
@@ -1934,8 +2011,8 @@ MainService::boolean_op (int mode)
 
   //  create the new shapes 
   db::Shapes &target_shapes = cv->layout ().cell (cv.cell_index ()).shapes (layer_index);
-  for (std::vector <db::Polygon>::const_iterator p = out.begin (); p != out.end (); ++p) {
-    db::Shape new_shape = target_shapes.insert (*p);
+  for (size_t i = 0; i < out.size (); ++i) {
+    db::Shape new_shape = insert_result (target_shapes, i);
     new_selection.push_back (lay::ObjectInstPath ());
     new_selection.back ().set_topcell (cv.cell_index ());
     new_selection.back ().set_cv_index (cv_index);
@@ -2305,12 +2382,17 @@ MainService::cm_make_array ()
 void
 MainService::make_array (unsigned int na, unsigned int nb, const db::DVector &a, const db::DVector &b)
 {
+  // An edit check needs the complete transaction to validate or undo the array.
+  const bool guarded = manager () && db::EditGuard::attached (manager ());
+  if (guarded && ! manager ()->is_enabled ()) {
+    throw tl::Exception (tl::to_string (tr ("Protected edits require undo buffering")));
+  }
+
   view ()->cancel_edits ();
 
-  //  undo support for small arrays only
-  bool has_undo = (na * nb < 1000);
+  // Keep the existing large-array memory policy for unguarded edits.
+  const bool has_undo = guarded || na * nb < 1000;
 
-  //  No undo support currently - the undo buffering is pretty inefficient right now.
   if (manager ()) {
     if (! has_undo) {
       manager ()->clear ();
@@ -2690,6 +2772,411 @@ private:
   int m_cv_index;
   db::cell_index_type m_topcell;
 };
+
+// Clipboard payloads outlive neither Duplicate's temporary clipboard nor a
+// subsequent Copy. Resolve layers and context once in a detached layout.
+class ShapePaste : public lay::DeferredPaste, private db::ClipboardDataInsertReceiver
+{
+public:
+  ShapePaste (lay::LayoutViewBase *view, bool interactive)
+    : mp_view (view), m_index (view->active_cellview_index ()), m_cv (view->cellview (m_index)),
+      m_ref (view->cellview_ref (m_index)), m_interactive (interactive), m_work (true)
+  {
+  }
+
+  ~ShapePaste () override
+  {
+    end_preview ();
+  }
+
+  bool prepare ()
+  {
+    if (m_interactive) {
+      m_previous = object_selection (mp_view);
+      if (m_previous.size () != mp_view->selection_size ()) {
+        return false;  //  Partial selection, rulers, or another editor.
+      }
+    }
+    auto &clip = db::Clipboard::instance ();
+    for (auto c = clip.begin (); c != clip.end (); ++c) {
+      if (! dynamic_cast<const DirectShapeClipboard *> (*c)) {
+        return false;
+      }
+    }
+
+    auto &layout = m_cv->layout ();
+    m_work.dbu (layout.dbu ());
+    for (auto l = layout.begin_layers (); l != layout.end_layers (); ++l) {
+      m_work.insert_layer ((*l).first, *(*l).second);
+    }
+    db::Cell &cell = m_work.cell (m_work.add_cell (""));
+    for (auto c = clip.begin (); c != clip.end (); ++c) {
+      const auto &data = static_cast<const DirectShapeClipboard *> (*c)->get ();
+      if (! data.insert (m_work, m_cv.context_trans ().inverted (), &cell, 0, this).empty ()) {
+        return false;
+      }
+    }
+    if (m_items.empty ()) {
+      return false;
+    }
+
+    lay::TransformationVariants tv (mp_view);
+    lay::TextInfo text_info (mp_view);
+    db::CplxTrans context = db::CplxTrans (layout.dbu ()) * m_cv.context_trans ();
+    for (auto &item : m_items) {
+      const db::Shape &shape = item.shape;
+      auto variants = tv.per_cv_and_layer (m_index, item.layer);
+      if (! variants || variants->size () != 1 || item.layer == layout.guiding_shape_layer ()) {
+        return false;
+      }
+      item.variant = variants->front ();
+      if (shape.is_box ()) {
+        item.service = mp_view->get_plugin<BoxService> ();
+      } else if (shape.is_path ()) {
+        item.service = mp_view->get_plugin<PathService> ();
+      } else if (shape.is_polygon ()) {
+        item.service = mp_view->get_plugin<PolygonService> ();
+      } else if (shape.is_text ()) {
+        item.service = mp_view->get_plugin<TextService> ();
+      }
+      if (! item.service) {
+        return false;
+      }
+      if (shape.is_text ()) {
+        db::Text text;
+        shape.text (text);
+        m_bbox += item.variant * text_info.bbox (context * text, mp_view->viewport ().trans () * item.variant);
+      } else {
+        m_bbox += item.variant * (context * shape.bbox ());
+      }
+    }
+
+    auto cv = mp_view->cellview_ref (m_index);
+    auto tech = layout.technology ();
+    auto hooks = EditorHooks::get_editor_hooks (tech ? tech->name () : std::string ());
+    for (auto h = hooks.begin (); h != hooks.end (); ++h) {
+      tl::shared_ptr<EditorHooks> hook (h.operator-> ());
+      if (can_defer_paste (hook.get (), cv)) {
+        m_hooks.push_back (hook.get ());
+        if (m_interactive && wants_paste_preview (hook.get ())) {
+          m_preview_hooks.push_back (hook.get ());
+        }
+      }
+    }
+    if (m_hooks.empty () || m_bbox.empty ()) {
+      return false;
+    }
+
+    if (m_interactive) {
+      for (auto &item : m_items) {
+        item.marker.reset (new lay::ShapeMarker (mp_view, m_index));
+        item.marker->set (item.shape, m_cv.context_trans (), { item.variant });
+        if (item.shape.is_text () || item.shape.bbox ().is_point ()) {
+          item.marker->set_vertex_shape (lay::ViewOp::Cross);
+          item.marker->set_vertex_size (9);
+        }
+        item.marker->thaw ();
+        m_groups[item.service].markers.emplace_back (nullptr, item.marker.get ());
+      }
+      preview ();
+    }
+    return true;
+  }
+
+  db::DBox bbox () const override { return m_bbox; }
+
+  db::DTrans move (const db::DPoint &start, const db::DPoint &p, lay::angle_constraint_type ac, db::DFTrans rotate) override
+  {
+    // Native shape services may snap independently, even in one selection.
+    db::DTrans result;
+    for (auto service : mp_view->get_plugins<Service> ()) {
+      auto g = m_groups.find (service);
+      if (g == m_groups.end ()) {
+        continue;
+      }
+      auto &group = g->second;
+      result = service->snapped_move (start, p, ac, rotate * group.trans.fp_trans (), group.markers);
+      group.trans = result;
+    }
+    //  The hooks can bring the whole paste to a better place close by.
+    const db::DVector shift = suggested ();
+    if (shift != db::DVector ()) {
+      for (auto &group : m_groups) {
+        group.second.trans = db::DTrans (shift) * group.second.trans;
+      }
+      result = db::DTrans (shift) * result;
+    }
+    for (auto &item : m_items) {
+      item.marker->set_trans (db::DCplxTrans (m_groups[item.service].trans) * local_to_view (item));
+    }
+    preview ();
+    return result;
+  }
+
+  bool commit (const db::DVector *distance, const db::DCplxTrans *transform) override
+  {
+    //  Ask whether every hook still accepts this paste while its preview is
+    //  live, so a hook can tell a cancelled placement from a new opt-in.
+    bool deferred = m_ref.is_valid () && valid ();
+    if (deferred) {
+      auto cv = mp_view->cellview_ref (m_index);
+      for (auto h = m_hooks.begin (); deferred && h != m_hooks.end (); ++h) {
+        tl::shared_ptr<EditorHooks> hook (h->get ());
+        deferred = hook.get () && can_defer_paste (hook.get (), cv);
+      }
+    }
+    end_preview ();
+    if (! deferred) {
+      restore_previous ();
+      return false;
+    }
+    if (! m_ref.is_valid () || ! valid ()) {
+      return false;
+    }
+    auto cv = mp_view->cellview_ref (m_index);
+    std::vector<unsigned int> layers;
+    std::vector<db::Shape> shapes;
+    for (auto &item : m_items) {
+      item.marker.reset ();
+      auto shape = item.shape;
+      if (m_interactive) {
+        shape = shape.shapes ()->transform (shape, placement (item, distance, transform));
+      }
+      layers.push_back (item.layer);
+      shapes.push_back (shape);
+    }
+
+    for (auto &h : m_hooks) {
+      tl::shared_ptr<EditorHooks> hook (h.get ());
+      if (! hook.get ()) {
+        restore_previous ();
+        return false;
+      }
+      if (veto_paste (hook.get (), cv, layers, shapes)) {
+        restore_previous ();
+        return false;
+      }
+    }
+
+    if (! m_interactive) {
+      mp_view->clear_selection ();
+    }
+    if (! valid ()) {
+      return false;
+    }
+    auto manager = mp_view->manager ();
+    NewObjectsSelection selection (m_index, m_cv.cell_index (), mp_view);
+    db::Transaction transaction (manager, tl::to_string (m_interactive ? tr ("Paste and move") : tr ("Paste")));
+    try {
+      manager->queue (static_cast<lay::Editables *> (mp_view), new db::Op ());
+      auto &cell = m_cv->layout ().cell (m_cv.cell_index ());
+      for (size_t i = 0; i < shapes.size (); ++i) {
+        selection.shape_inserted (m_cv.cell_index (), layers[i], cell.shapes (layers[i]).insert (shapes[i]));
+      }
+      mp_view->update_content ();
+    } catch (...) {
+      transaction.cancel ();
+      mp_view->clear_selection ();
+      throw;
+    }
+    return true;
+  }
+
+private:
+  struct Item {
+    Item (unsigned int l, const db::Shape &s) : layer (l), shape (s), service (0) { }
+    unsigned int layer;
+    db::Shape shape;
+    Service *service;
+    db::DCplxTrans variant;
+    std::unique_ptr<lay::ShapeMarker> marker;
+  };
+
+  struct Group {
+    Service::Markers markers;
+    db::DTrans trans;
+  };
+
+  lay::LayoutViewBase *mp_view;
+  int m_index;
+  lay::CellView m_cv;
+  lay::CellViewRef m_ref;
+  bool m_interactive;
+  db::Layout m_work;
+  std::vector<Item> m_items;
+  std::map<Service *, Group> m_groups;
+  std::vector<tl::weak_ptr<EditorHooks> > m_hooks, m_preview_hooks;
+  size_t m_notified = 0;
+  std::vector<lay::ObjectInstPath> m_previous;
+  db::DBox m_bbox;
+
+  void shape_inserted (db::cell_index_type, int layer, const db::Shape &shape) override
+  {
+    m_items.emplace_back (layer, shape);
+  }
+
+  db::CplxTrans local_to_view (const Item &item) const
+  {
+    return item.variant * db::CplxTrans (m_work.dbu ()) * m_cv.context_trans ();
+  }
+
+  db::ICplxTrans placement (const Item &item, const db::DVector *distance, const db::DCplxTrans *transform) const
+  {
+    const auto &last = m_groups.at (item.service).trans;
+    auto t = distance ? db::DTrans (*distance) * db::DTrans (last.fp_trans ()) : last;
+    auto tt = local_to_view (item);
+    return db::ICplxTrans (tt.inverted () * (transform ? *transform : db::DCplxTrans (t)) * tt);
+  }
+
+  //  A failed observer must not suppress another observer or the final veto.
+  template <class Callback>
+  static void notify_preview (const Callback &callback)
+  {
+    try {
+      callback ();
+    } catch (tl::CancelException &) {
+    } catch (tl::Exception &ex) {
+      tl::error << ex.msg ();
+    } catch (std::exception &ex) {
+      tl::error << ex.what ();
+    } catch (...) {
+      //  Cleanup can run from the cancelled placement's destructor.
+    }
+  }
+
+  //  The current placement. Every update starts from the unchanged clipboard geometry.
+  void placed (db::Shapes &scratch, std::vector<unsigned int> &layers, std::vector<db::Shape> &shapes) const
+  {
+    for (const auto &item : m_items) {
+      layers.push_back (item.layer);
+      shapes.push_back (scratch.transform (scratch.insert (item.shape), placement (item, 0, 0)));
+    }
+  }
+
+  db::DVector suggested ()
+  {
+    db::Vector shift;
+    if (m_interactive && m_ref.is_valid () && valid ()) {
+      auto cv = m_ref;
+      for (size_t i = 0; i < m_hooks.size () && shift == db::Vector (); ++i) {
+        tl::shared_ptr<EditorHooks> hook (m_hooks [i].get ());
+        if (hook.get ()) {
+          db::Shapes scratch (true);
+          std::vector<unsigned int> layers;
+          std::vector<db::Shape> shapes;
+          placed (scratch, layers, shapes);
+          notify_preview ([&] () { shift = snap_paste (hook.get (), cv, layers, shapes); });
+        }
+      }
+    }
+    return shift == db::Vector () ? db::DVector () : local_to_view (m_items.front ()) * shift;
+  }
+
+  void preview ()
+  {
+    if (m_preview_hooks.empty ()) {
+      return;
+    }
+    notify_preview ([&] () {
+      if (! m_ref.is_valid () || ! valid ()) {
+        end_preview ();
+        return;
+      }
+
+      db::Shapes scratch (true);
+      std::vector<unsigned int> layers;
+      std::vector<db::Shape> shapes;
+      placed (scratch, layers, shapes);
+
+      //  Cancellation can destroy this placement inside a callback. Keep
+      //  the arguments local and check the lifetime of its owned layout.
+      tl::weak_ptr<db::Layout> alive (&m_work);
+      auto cv = m_ref;
+      for (size_t i = 0; alive.get () && cv.is_valid () && i < m_preview_hooks.size (); ++i) {
+        tl::shared_ptr<EditorHooks> hook (m_preview_hooks[i].get ());
+        if (hook.get ()) {
+          m_notified = std::max (m_notified, i + 1);
+          notify_preview ([&] () { preview_paste (hook.get (), cv, layers, shapes); });
+        }
+      }
+    });
+  }
+
+  void end_preview ()
+  {
+    //  Swap first so commit and cancellation cannot both end the session.
+    std::vector<tl::weak_ptr<EditorHooks> > hooks;
+    hooks.swap (m_preview_hooks);
+    if (hooks.empty ()) {
+      return;
+    }
+    auto cv = m_ref;
+    const size_t count = m_notified;
+    for (size_t i = 0; i < count; ++i) {
+      //  LayoutViewBase clears its move service before plugin teardown.
+      if (! cv.is_valid () || ! cv.view ()->move_service ()) {
+        break;
+      }
+      tl::shared_ptr<EditorHooks> hook (hooks[i].get ());
+      if (hook.get ()) {
+        notify_preview ([&] () { end_paste_preview (hook.get (), cv); });
+      }
+    }
+  }
+
+  //  An interactive paste that does not commit returns to the selection it
+  //  replaced, provided every object still exists in this view.
+  void restore_previous ()
+  {
+    if (! m_interactive || m_previous.empty () || ! valid ()) {
+      return;
+    }
+    for (const auto &path : m_previous) {
+      if (! path.is_valid (mp_view)) {
+        return;
+      }
+    }
+    set_object_selection (mp_view, m_previous);
+    mp_view->signal_selection_changed ();
+  }
+
+  bool valid () const
+  {
+    auto manager = mp_view->manager ();
+    if (! mp_view->is_editable () || ! manager || ! manager->is_enabled () || manager->transacting () ||
+        manager->replaying () || ! db::EditGuard::attached (manager) ||
+        mp_view->active_cellview_index () != m_index || mp_view->active_cellview () != m_cv || ! m_cv.is_valid ()) {
+      return false;
+    }
+    const auto &layout = m_cv->layout ();
+    lay::TransformationVariants tv (mp_view);
+    for (auto &item : m_items) {
+      auto variants = tv.per_cv_and_layer (m_index, item.layer);
+      if (! variants || variants->size () != 1 || variants->front () != item.variant ||
+          ! layout.is_valid_layer (item.layer) || layout.get_properties (item.layer) != m_work.get_properties (item.layer)) {
+        return false;
+      }
+    }
+    return layout.dbu () == m_work.dbu ();
+  }
+};
+
+std::unique_ptr<lay::DeferredPaste>
+prepare_shape_paste (lay::LayoutViewBase *view, bool interactive)
+{
+  if (view->active_cellview_index () < 0 || ! view->manager ()->is_enabled () || view->manager ()->replaying ()) {
+    return {};
+  }
+  const auto &cv = view->active_cellview ();
+  if (! cv.is_valid () || ! cv.specific_path ().empty () || cv->layout ().cell (cv.cell_index ()).is_proxy ()) {
+    return {};
+  }
+  std::unique_ptr<ShapePaste> paste (new ShapePaste (view, interactive));
+  if (! paste->prepare ()) {
+    return {};
+  }
+  return paste;
+}
 
 void 
 MainService::paste ()

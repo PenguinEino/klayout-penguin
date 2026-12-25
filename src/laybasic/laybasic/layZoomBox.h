@@ -46,6 +46,9 @@ public:
   void begin (const db::DPoint &pos);
   void begin_pan (const db::DPoint &pos);
 
+  bool drawing_box () const { return mp_box != 0; }
+  void cancel_box () { if (mp_box) drag_cancel (); }
+
   lay::ViewService *view_service_interface ()
   {
     return this;

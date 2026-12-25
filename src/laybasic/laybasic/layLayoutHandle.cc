@@ -22,6 +22,7 @@
 
 #include "layLayoutHandle.h"
 
+#include "dbEditGuard.h"
 #include "dbWriter.h"
 #include "dbReader.h"
 #include "tlStaticObjects.h"
@@ -132,7 +133,23 @@ LayoutHandle::on_technology_changed ()
 void
 LayoutHandle::layout_changed ()
 {
-  m_dirty = true;
+  if (auto result = db::EditGuard::history_result_event (mp_layout->manager ())) {
+    result->add (this, &LayoutHandle::history_result);
+  } else {
+    m_dirty = true;
+  }
+}
+
+void
+LayoutHandle::history_result (bool retained)
+{
+  if (retained) {
+    m_dirty = true;
+  } else if (! m_dirty) {
+    // Invalidation signals are coalesced until update. Re-arm them so the
+    // next real change on the same layer still raises the save warning.
+    mp_layout->update ();
+  }
 }
 
 void
@@ -221,7 +238,7 @@ LayoutHandle::remove_ref ()
   if (tl::verbosity () >= 50) {
     tl::info << "Remove reference from " << m_name;
   }
-  if (--m_ref_count <= 0) {
+  if (m_ref_count.fetch_sub (1) <= 1) {
     //  not nice, but hopefully we can do so:
     delete this;
   }
@@ -298,6 +315,13 @@ LayoutHandle::set_save_options (const db::SaveLayoutOptions &options, bool valid
 void
 LayoutHandle::save_as (const std::string &fn, tl::OutputStream::OutputStreamMode om, const db::SaveLayoutOptions &options, bool update, int keep_backups)
 {
+  // Observer transactions temporarily clear Manager::replaying (). The
+  // history result stays pending through both callbacks and any inverse.
+  // Refuse before changing the file watcher, save metadata or output file.
+  if (db::EditGuard::history_result_event (mp_layout->manager ())) {
+    throw tl::Exception (tl::to_string (tr ("Cannot save a layout during guarded history replay")));
+  }
+
   if (update) {
 
     //  We must not load with the original options after we have saved the file - hence we reset the

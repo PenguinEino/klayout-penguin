@@ -37,6 +37,7 @@
 #include "tlArch.h"
 
 #include "version.h"
+#include "penguinPackage.h"
 
 //  required to force linking of the "lib" and other modules
 #include "libForceLink.h"
@@ -90,6 +91,8 @@ FORCE_LINK_GSI_QTUITOOLS
 #include <iostream>
 #include <fstream>
 #include <memory>
+#include <string>
+#include <vector>
 #include <cstdlib>
 
 int klayout_main (int &argc, char **argv);
@@ -278,8 +281,20 @@ static void set_log_file (const std::string &log_file)
  *  Note that by definition, klayout_main receives arguments in UTF-8
  */
 int
-klayout_main (int &argc, char **argv)
+klayout_main (int &org_argc, char **org_argv)
 {
+  //  A packaged KLayout Penguin sets up its environment and adds its panel to the arguments.
+  std::vector<std::string> args (org_argv, org_argv + org_argc);
+  penguin::start_package (args);
+
+  std::vector<char *> arg_pointers;
+  for (auto &a : args) {
+    arg_pointers.push_back (&a [0]);
+  }
+  arg_pointers.push_back (0);
+  int argc = int (args.size ());
+  char **argv = arg_pointers.data ();
+
   //  install the version strings
   lay::Version::set_exe_name (prg_exe_name);
   lay::Version::set_name (prg_name);

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+if [[ -n "${PDK:-}" && "$PDK" != TR-1um ]]; then
+  echo "No Penguin process adapter for $PDK" >&2
+  exit 1
+fi
+if [[ -z "${PDK:-}" || -z "${KLAYOUT_PATH:-}" ]]; then
+  exec "$root/penguin/env" "$root/penguin/run" "$@"
+fi
+lib="$root/build-release"
+# The overlay libraries, and the variable that makes the stock KLayout load them.
+if [[ $(uname) == Darwin ]]; then
+  native() { echo "$lib/libklayout_$1.0.30.13.dylib"; }
+  path=DYLD_LIBRARY_PATH
+else
+  native() { echo "$lib/libklayout_$1.so.0.30.13"; }
+  path=LD_LIBRARY_PATH
+fi
+for target in db laybasic layui lay; do
+  if [[ ! -f "$(native $target)" || -L "$(native $target)" ]]; then
+    echo "Run $root/penguin/build first." >&2
+    exit 1
+  fi
+done
+# A pre-constraint overlay can still preview and veto edits.
+if [[ ! -f "$(native edt)" || -L "$(native edt)" ]]; then
+  echo "Native DRD snap unavailable in this overlay. Run $root/penguin/build to enable it." >&2
+fi
+# Keep the existing PDK user's settings and macro directory intact.
+export KLAYOUT_HOME="${PENGUIN_HOME:-$HOME/.klayout-penguin-$PDK}"
+export KLAYOUT_PYTHONPATH="$root/penguin/python${KLAYOUT_PYTHONPATH:+:$KLAYOUT_PYTHONPATH}"
+export "$path=$lib${!path:+:${!path}}"
+# penguin/test sets PENGUIN_LAYOUT where the widgets are not as wide as on macOS.
+exec klayout -e -rm "$root/penguin/start.py" ${PENGUIN_LAYOUT:+-rm "$PENGUIN_LAYOUT"} "$@"

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: 不具合の調査
+description: 再現操作や静的レビューで見つけた疑いを記録する
+labels: ["needs-repro"]
+body:
+  - type: textarea
+    id: revision
+    attributes:
+      label: 対象の版と環境
+      description: コミット、PDK、OS、表示倍率、使用した入力機器
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現手順と正常な対照例
+      description: 初期状態、操作順、期待した結果、実際の結果。未実行の推測は区別する
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 影響と検証方法
+      description: 根拠となるコード、ログ、復帰手順、再発を検出する試験。機密の設計は添付しない
+    validations:
+      required: true

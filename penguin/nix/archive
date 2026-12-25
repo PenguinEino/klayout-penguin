@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Pack KLayout Penguin with its compiled libraries, as an input of the flake PenguinEino/eda.
+
+    penguin/nix/archive OUT.tar.xz SYSTEM=DIR... [--commit COMMIT]
+
+DIR is what "nix build '.?dir=penguin/nix#klayout-penguin.native'" made on a SYSTEM such as x86_64-linux, from
+the same commit. The archive has the places of the repository, so that penguin/nix/flake.nix works in both.
+Its content depends on the commit and the libraries only.
+"""
+import argparse
+import datetime
+import io
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+
+ROOT = Path(__file__).resolve().parents[2]
+PARTS = ("LICENSE", "LICENSES", "COPYRIGHT", "NOTICE.md", "THIRD_PARTY.md", "penguin/nix", "penguin/start.py",
+         "penguin/python/penguin", "penguin/xschem", "penguin/package/smoke.py", "penguin/package/examples")
+LIBRARIES = {f"libklayout_{name}" for name in ("db", "laybasic", "layui", "edt", "lay")}
+# The home folder of whoever compiled the libraries must not reach the users.
+PRIVATE = re.compile(rb"/Users/[A-Za-z]|/home/[a-z]|[A-Z]:\\Users\\")
+
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", str(ROOT), *args])
+
+
+def native(argument):
+    """The files of one system, {name in the archive: content}."""
+    system, _, folder = argument.partition("=")
+    if not re.fullmatch(r"(aarch64|x86_64)-(darwin|linux)", system) or not folder:
+        raise SystemExit(f"Not SYSTEM=DIR: {argument}")
+    files = {p.relative_to(folder).as_posix(): p.read_bytes() for p in Path(folder).rglob("*") if p.is_file()}
+    kind = "0.30.13.dylib" if system.endswith("darwin") else "so.0.30.13"
+    if set(files) != {"base", *(f"lib/{name}.{kind}" for name in LIBRARIES)}:
+        raise SystemExit(f"These are not the libraries for {system}: {sorted(files)}")
+    return {f"native/{system}/{name}": data for name, data in files.items()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("native", nargs="+", metavar="SYSTEM=DIR")
+    parser.add_argument("--commit", default="HEAD")
+    args = parser.parse_args()
+    commit, stamp = git("show", "-s", "--format=%H %ct", args.commit).decode().split()
+    # As in flake.nix.
+    version = f"{datetime.datetime.fromtimestamp(int(stamp), datetime.timezone.utc):%Y%m%d}-{commit[:7]}"
+
+    files = {"VERSION": (version + "\n").encode()}
+    executable = set()
+    with tarfile.open(fileobj=io.BytesIO(git("archive", commit, "--", *PARTS))) as tree:
+        for member in tree:
+            if member.isfile():
+                files[member.name] = tree.extractfile(member).read()
+                if member.mode & 0o100:
+                    executable.add(member.name)
+            elif not (member.isdir() or member.name == "pax_global_header"):
+                raise SystemExit(f"Unexpected entry {member.name}")
+    for argument in args.native:
+        files.update(native(argument))
+    for name, data in files.items():
+        if match := PRIVATE.search(data):
+            raise SystemExit(f"{name} names a private place: {match[0].decode()}…")
+
+    with tarfile.open(args.out, "x:xz", format=tarfile.USTAR_FORMAT) as archive:
+        for name in sorted(files):
+            info = tarfile.TarInfo(f"klayout-penguin/{name}")
+            info.size, info.mtime = len(files[name]), int(stamp)
+            info.mode = 0o755 if name in executable else 0o644
+            archive.addfile(info, io.BytesIO(files[name]))
+    print(f"{version}: {sum(map(len, files.values())) / 1e6:.1f} MB, {args.out.stat().st_size / 1e6:.1f} MB packed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

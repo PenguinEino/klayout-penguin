@@ -26,6 +26,7 @@
 #include "dbLibrary.h"
 #include "edtPlugin.h"
 #include "edtService.h"
+#include "edtPropertiesPageUtils.h"
 #include "edtEditorOptionsPages.h"
 #include "edtDialogs.h"
 #include "layFinder.h"
@@ -46,7 +47,7 @@ Service::Service (db::Manager *manager, lay::LayoutViewBase *view, db::ShapeIter
     db::Object (manager),
     mp_view (view),
     mp_transient_marker (0), 
-    m_mouse_buttons (0), m_mouse_in_view (false), m_editing (false), m_immediate (false),
+    m_mouse_buttons (0), m_mouse_in_view (false), m_editing (false), m_rejected (false), m_click_rejected (false), m_immediate (false),
     m_selection_maybe_invalid (false),
     m_cell_inst_service (false),
     m_flags (flags),
@@ -63,6 +64,7 @@ Service::Service (db::Manager *manager, lay::LayoutViewBase *view, db::ShapeIter
     dm_selection_to_view (this, &edt::Service::do_selection_to_view)
 { 
   mp_view->geom_changed_event.add (this, &edt::Service::geometry_changing);
+  db::EditGuard::history_start_event ().add (this, &Service::suspend_selection);
 }
 
 Service::Service (db::Manager *manager, lay::LayoutViewBase *view)
@@ -70,7 +72,7 @@ Service::Service (db::Manager *manager, lay::LayoutViewBase *view)
     db::Object (manager),
     mp_view (view),
     mp_transient_marker (0), 
-    m_mouse_buttons (0), m_mouse_in_view (false), m_editing (false), m_immediate (false),
+    m_mouse_buttons (0), m_mouse_in_view (false), m_editing (false), m_rejected (false), m_click_rejected (false), m_immediate (false),
     m_selection_maybe_invalid (false),
     m_cell_inst_service (true),
     m_flags (db::ShapeIterator::Nothing),
@@ -86,6 +88,27 @@ Service::Service (db::Manager *manager, lay::LayoutViewBase *view)
     dm_selection_to_view (this, &edt::Service::do_selection_to_view)
 { 
   mp_view->geom_changed_event.add (this, &edt::Service::geometry_changing);
+  db::EditGuard::history_start_event ().add (this, &Service::suspend_selection);
+}
+
+void
+Service::suspend_selection (db::Manager *m, db::EditGuard::HistoryFinishers *finish)
+{
+  if (m != db::Object::manager () || m_selection.empty ()) {
+    return;
+  }
+
+  // Undo can destroy the instance behind even an is_valid() check. Use
+  // the same detached values as the Properties dialog on rejected edits.
+  auto saved = std::make_shared<ObjectPropertiesSelection> (this);
+  auto restore = saved->save_selection (true);
+  tl::weak_ptr<Service> service (this);
+  finish->emplace_back ([service, saved, restore] (bool accepted) mutable {
+    if (service && (accepted || ! restore ())) {
+      service->view ()->signal_selection_changed ();
+    }
+  });
+  clear_selection ();
 }
 
 Service::~Service ()
@@ -221,6 +244,12 @@ Service::update_vector_snapped_marker (const lay::InstanceMarker *im, const db::
 db::DVector
 Service::snap_marker_to_grid (const db::DVector &v, bool &snapped) const
 {
+  return snap_marker_to_grid (v, snapped, m_markers);
+}
+
+db::DVector
+Service::snap_marker_to_grid (const db::DVector &v, bool &snapped, const Markers &markers) const
+{
   if (! m_snap_objects_to_grid) {
     return v;
   }
@@ -236,7 +265,7 @@ Service::snap_marker_to_grid (const db::DVector &v, bool &snapped) const
 
   db::DTrans tt = db::DTrans (vv);
 
-  for (auto m = m_markers.begin (); m != m_markers.end () && count > 0; ++m) {
+  for (auto m = markers.begin (); m != markers.end () && count > 0; ++m) {
 
     const lay::ShapeMarker *sm = dynamic_cast<const lay::ShapeMarker *> (m->second);
     const lay::InstanceMarker *im = dynamic_cast<const lay::InstanceMarker *> (m->second);
@@ -503,13 +532,18 @@ Service::copy_selected (unsigned int inst_mode)
   //  create one ClipboardData object per cv_index because, this one assumes that there is
   //  only one source layout object.
   std::set <unsigned int> cv_indices;
+  bool direct = true;
   for (EditableSelectionIterator r = begin_selection (); ! r.at_end (); ++r) {
     cv_indices.insert (r->cv_index ());
+    const auto &cv = view ()->cellview (r->cv_index ());
+    direct = direct && ! r->is_cell_inst () && r->begin () == r->end () &&
+             r->cv_index () == (unsigned int) view ()->active_cellview_index () && cv.specific_path ().empty () &&
+             r->layer () != cv->layout ().guiding_shape_layer ();
   }
 
   for (std::set <unsigned int>::const_iterator cvi = cv_indices.begin (); cvi != cv_indices.end (); ++cvi) {
 
-    db::ClipboardValue<edt::ClipboardData> *cd = new db::ClipboardValue<edt::ClipboardData> ();
+    SelectionClipboard *cd = direct ? new DirectShapeClipboard () : new SelectionClipboard ();
 
     //  add the selected objects to the clipboard data objects.
     const lay::CellView &cv = view ()->cellview (*cvi);
@@ -517,8 +551,21 @@ Service::copy_selected (unsigned int inst_mode)
       if (r->cv_index () == *cvi) {
         if (! r->is_cell_inst ()) {
           cd->get ().add (cv->layout (), r->layer (), r->shape (), cv.context_trans () * r->trans ());
+          if (r->shape ().prop_id ()) {
+            cd->shapes [cv->layout ().get_properties (r->layer ())].insert (r->shape ().prop_id ());
+          }
         } else {
-          cd->get ().add (cv->layout (), r->back ().inst_ptr, inst_mode, cv.context_trans () * r->trans ());
+          const auto &inst = r->back ().inst_ptr;
+          cd->get ().add (cv->layout (), inst, inst_mode, cv.context_trans () * r->trans ());
+          if (inst.prop_id ()) {
+            // ClipboardData::add always uses a fresh master in deep mode,
+            // except for proxies which are recovered by context.
+            if (inst_mode == 1 && ! cv->layout ().cell (inst.cell_index ()).is_proxy ()) {
+              cd->deep_instances.insert (inst.prop_id ());
+            } else {
+              cd->references.emplace_back (cv->layout ().cell_name (inst.cell_index ()), inst.prop_id ());
+            }
+          }
         }
       }
     }
@@ -559,46 +606,49 @@ Service::begin_move (lay::Editable::MoveMode mode, const db::DPoint &p, lay::ang
   return false;
 }
 
-void  
-Service::move (const db::DPoint &pu, lay::angle_constraint_type ac)
+db::DTrans
+Service::snapped_move (const db::DPoint &start, const db::DPoint &pu, lay::angle_constraint_type ac,
+                       db::DFTrans orientation, const Markers &markers)
 {
   m_alt_ac = ac;
-
-  if (view ()->is_editable () && m_moving) {
-
-    db::DPoint ref = snap (m_move_start);
-    bool snapped = false;
-    db::DPoint p = ref + snap_marker_to_grid (pu - m_move_start, snapped);
-    if (! snapped) {
-      p = ref + snap (pu - m_move_start, false /*move*/);
-    }
-
-    move_markers (db::DTrans (p - db::DPoint ()) * db::DTrans (m_move_trans.fp_trans ()) * db::DTrans (db::DPoint () - ref));
-
+  db::DPoint ref = snap (start);
+  bool snapped = false;
+  db::DPoint p = ref + snap_marker_to_grid (pu - start, snapped, markers);
+  if (! snapped) {
+    p = ref + snap (pu - start, false /*move*/);
   }
-
   m_alt_ac = lay::AC_Global;
+  return db::DTrans (p - db::DPoint ()) * db::DTrans (orientation) * db::DTrans (db::DPoint () - ref);
 }
 
-void  
+Service::Markers
+Service::moving_markers () const
+{
+  //  Every service moves its own part of the selection. The snapping has to look at
+  //  the whole selection, so that all parts move by the same distance.
+  Markers markers;
+  for (auto s : view ()->get_plugins <edt::Service> ()) {
+    if (s->m_moving) {
+      markers.insert (markers.end (), s->m_markers.begin (), s->m_markers.end ());
+    }
+  }
+  return markers;
+}
+
+void
+Service::move (const db::DPoint &pu, lay::angle_constraint_type ac)
+{
+  if (view ()->is_editable () && m_moving) {
+    move_markers (snapped_move (m_move_start, pu, ac, m_move_trans.fp_trans (), moving_markers ()));
+  }
+}
+
+void
 Service::move_transform (const db::DPoint &pu, db::DFTrans tr, lay::angle_constraint_type ac)
 {
-  m_alt_ac = ac;
-
   if (view ()->is_editable () && m_moving) {
-
-    db::DPoint ref = snap (m_move_start);
-    bool snapped = false;
-    db::DPoint p = ref + snap_marker_to_grid (pu - m_move_start, snapped);
-    if (! snapped) {
-      p = ref + snap (pu - m_move_start, false /*move*/);
-    }
-
-    move_markers (db::DTrans (p - db::DPoint ()) * db::DTrans (tr * m_move_trans.fp_trans ()) * db::DTrans (db::DPoint () - ref));
-
+    move_markers (snapped_move (m_move_start, pu, ac, tr * m_move_trans.fp_trans (), moving_markers ()));
   }
-
-  m_alt_ac = lay::AC_Global;
 }
 
 void
@@ -787,7 +837,7 @@ Service::transform (const db::DCplxTrans &trans, const std::vector<db::DCplxTran
           new_path.set_shape (new_shapes.find (s->shape ())->second);
 
           //  modify the selection
-          m_selection.erase (*s);
+          erase_selection_entry (*s);
           s = m_selection.insert (new_path).first.operator-> ();
 
         }
@@ -859,7 +909,7 @@ Service::transform (const db::DCplxTrans &trans, const std::vector<db::DCplxTran
           new_path.back ().inst_ptr = new_insts.find (i->back ().inst_ptr)->second;
 
           //  modify the selection
-          m_selection.erase (*i);
+          erase_selection_entry (*i);
           i = m_selection.insert (new_path).first.operator-> ();
 
         }
@@ -920,6 +970,7 @@ Service::mouse_move_event (const db::DPoint &p, unsigned int buttons, bool prio)
         }
       }
       if (m_editing) {
+        resume_editing ();
         do_mouse_move (p);
       } else {
         do_mouse_move_inactive (p);
@@ -947,6 +998,7 @@ Service::mouse_press_event (const db::DPoint &p, unsigned int buttons, bool prio
     if ((buttons & lay::LeftButton) != 0) {
 
       m_alt_ac = lay::ac_from_buttons (buttons);
+      m_click_rejected = false;
 
       if (! m_editing) {
 
@@ -955,8 +1007,10 @@ Service::mouse_press_event (const db::DPoint &p, unsigned int buttons, bool prio
         begin_edit (p);
 
       } else {
+        resume_editing ();
         if (do_mouse_click (p)) {
           finish_editing (false);
+          m_click_rejected = m_rejected;
         }
       }
 
@@ -991,7 +1045,10 @@ Service::mouse_double_click_event (const db::DPoint &p, unsigned int buttons, bo
   m_mouse_pos = p;
   m_mouse_buttons = buttons;
 
-  if (m_editing && prio && (buttons & lay::LeftButton) != 0) {
+  if (m_click_rejected && prio && (buttons & lay::LeftButton) != 0) {
+    //  second half of a click that did nothing
+    return true;
+  } else if (m_editing && prio && (buttons & lay::LeftButton) != 0) {
     m_alt_ac = lay::ac_from_buttons (buttons);
     finish_editing (false);
     return true;
@@ -1020,7 +1077,7 @@ bool
 Service::key_event (unsigned int key, unsigned int buttons)
 {
   if (view ()->is_editable () && m_editing && buttons == 0 && key == lay::KeyBackspace) {
-    do_delete ();
+    undo_step ();
     return true;
   } else if (view ()->is_editable () && m_editing && buttons == 0 && (key == lay::KeyEnter || key == lay::KeyReturn)) {
     m_alt_ac = lay::AC_Global;
@@ -1032,14 +1089,52 @@ Service::key_event (unsigned int key, unsigned int buttons)
 }
 
 void
+Service::undo_step ()
+{
+  if (m_editing) {
+    resume_editing ();
+    do_delete ();
+    //  The menu follows by a timer. Until then the key for Redo would be lost.
+    auto menu = dispatcher () ? dispatcher ()->menu () : 0;
+    if (menu && m_editing && can_redo_step () && menu->is_valid ("edit_menu.redo")) {
+      menu->action ("edit_menu.redo")->set_enabled (true);
+    }
+  }
+}
+
+void
+Service::redo_step ()
+{
+  if (m_editing && can_redo_step ()) {
+    resume_editing ();
+    do_redo ();
+  }
+}
+
+void
 Service::finish_editing (bool accept)
 {
+  resume_editing ();
   do_finish_edit (accept);
+  m_alt_ac = lay::AC_Global;
 
-  m_editing = false;
+  //  The points stay, so the next click continues from the last good one.
+  if (m_rejected && m_editing) {
+    return;
+  }
+
+  m_editing = m_rejected = false;
   show_toolbox (false);
   set_edit_marker (0);
-  m_alt_ac = lay::AC_Global;
+}
+
+void
+Service::resume_editing ()
+{
+  if (m_rejected) {
+    m_rejected = false;
+    do_resume_edit ();
+  }
 }
 
 void
@@ -1051,7 +1146,7 @@ Service::activated ()
     set_edit_marker (0);
 
     m_immediate = do_activated ();
-    m_editing = false;
+    m_editing = m_rejected = false;
 
   }
 }
@@ -1072,7 +1167,7 @@ Service::edit_cancel ()
   move_cancel ();
   if (m_editing) {
     do_cancel_edit ();
-    m_editing = false;
+    m_editing = m_rejected = false;
     set_edit_marker (0);
   }
 }
@@ -1523,8 +1618,7 @@ Service::select (const db::DBox &box, lay::Editable::SelectionMode mode)
   //  clear before unless "add" is selected
   if (mode == lay::Editable::Replace) {
     if (! m_selection.empty ()) {
-      m_selection.clear ();
-      m_selection_maybe_invalid = false;
+      clear_selection_entries ();
       needs_update = true;
     }
   }
@@ -1545,8 +1639,7 @@ Service::select (const db::DBox &box, lay::Editable::SelectionMode mode)
     //  unconditional selection
     if (mode == lay::Editable::Reset) {
       if (! m_selection.empty ()) {
-        m_selection.clear ();
-        m_selection_maybe_invalid = false;
+        clear_selection_entries ();
         needs_update = true;
       }
     } else {
@@ -1591,8 +1684,7 @@ Service::select (const db::DBox &box, lay::Editable::SelectionMode mode)
     lay::ShapeFinder::iterator f0 = finder.begin ();
     if (box.is_point () && f0 != finder.end () && f0->layer () == view ()->cellview (f0->cv_index ())->layout ().guiding_shape_layer ()) {
 
-      m_selection.clear ();
-      m_selection_maybe_invalid = false;
+      clear_selection_entries ();
       select (*f0, mode);
       m_previous_selection.insert (*f0);
       needs_update = true;
@@ -1603,8 +1695,7 @@ Service::select (const db::DBox &box, lay::Editable::SelectionMode mode)
       //  clear the selection if it was consisting of a guiding shape before
       objects::const_iterator s0 = m_selection.begin (); 
       if (s0 != m_selection.end () && s0->is_valid (view ()) && s0->layer () == view ()->cellview (s0->cv_index ())->layout ().guiding_shape_layer ()) {
-        m_selection.clear ();
-        m_selection_maybe_invalid = false;
+        clear_selection_entries ();
       }
 
       //  collect the founds from the finder
@@ -1652,6 +1743,7 @@ Service::selection () const
           valid_sel.insert (*r);
         }
       }
+      selection_invalidated_event () (this);
       m_selection.swap (valid_sel);
     }
 
@@ -1690,6 +1782,28 @@ Service::begin_transient_selection () const
   return EditableSelectionIterator (this, true);
 }
 
+void
+Service::clear_selection_entries ()
+{
+  if (! m_selection.empty ()) {
+    selection_invalidated_event () (this);
+    m_selection.clear ();
+  }
+  m_selection_maybe_invalid = false;
+}
+
+bool
+Service::erase_selection_entry (const lay::ObjectInstPath &obj)
+{
+  auto entry = m_selection.find (obj);
+  if (entry == m_selection.end ()) {
+    return false;
+  }
+  selection_invalidated_event () (this);
+  m_selection.erase (entry);
+  return true;
+}
+
 bool
 Service::select (const lay::ObjectInstPath &obj, lay::Editable::SelectionMode mode)
 {
@@ -1715,9 +1829,7 @@ Service::select (const lay::ObjectInstPath &obj, lay::Editable::SelectionMode mo
   } else if (mode == lay::Editable::Reset) {
 
     //  unselect
-    if (m_selection.find (obj) != m_selection.end ()) {
-
-      m_selection.erase (obj);
+    if (erase_selection_entry (obj)) {
       selection_to_view ();
       return true;
 
@@ -1726,9 +1838,7 @@ Service::select (const lay::ObjectInstPath &obj, lay::Editable::SelectionMode mo
   } else {
 
     //  invert selection
-    if (m_selection.find (obj) != m_selection.end ()) {
-      m_selection.erase (obj);
-    } else {
+    if (! erase_selection_entry (obj)) {
       obj_iterator o = m_selection.insert (obj).first;
       (const_cast <lay::ObjectInstPath &> (*o)).set_seq (m_seq); // we can do that since the sequence number is not part of the less operator
     }
@@ -1768,7 +1878,11 @@ Service::move_markers (const db::DTrans &t)
 void
 Service::begin_edit (const db::DPoint &p)
 {
+  m_click_rejected = false;
   do_begin_edit (p);
+  if (m_click_rejected) {
+    return;
+  }
   show_toolbox (true);
   m_editing = true;
 }
@@ -1916,16 +2030,15 @@ Service::do_selection_to_view ()
 void 
 Service::set_selection (std::vector <lay::ObjectInstPath>::const_iterator s1, std::vector <lay::ObjectInstPath>::const_iterator s2)
 {
-  m_selection.clear ();
+  clear_selection_entries ();
   m_selection.insert (s1, s2);
-  m_selection_maybe_invalid = false;
   selection_to_view ();
 }
 
 void 
 Service::remove_selection (const lay::ObjectInstPath &sel)
 {
-  m_selection.erase (sel);
+  erase_selection_entry (sel);
   selection_to_view ();
 }
 

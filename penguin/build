@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Rebuild the changed native libraries against the EDA shell's exact Qt
+# and KLayout ABI. Keep the stock executable, bindings and stream plugins.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PENGUIN_EDA=$(cd "${PENGUIN_EDA:-penguin/nix}" && pwd)
+export PENGUIN_EDA
+expr='(builtins.getFlake ("path:" + builtins.getEnv "PENGUIN_EDA")).inputs.nix-eda.legacyPackages.${builtins.currentSystem}.klayout'
+drv=$(nix eval --impure --raw --expr "$expr.drvPath")
+base=$(nix eval --impure --raw --expr "$expr.outPath")
+[[ "$base" == *-klayout-0.30.13 && $(uname) =~ ^(Darwin|Linux)$ ]] || { echo "Expected macOS or Linux, and KLayout 0.30.13" >&2; exit 1; }
+./penguin/env klayout -v
+nix develop "$drv" -c ./penguin/nix/compile "$base"
+echo "$base" >build-release/.penguin-base

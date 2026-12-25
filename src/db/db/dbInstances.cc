@@ -929,6 +929,12 @@ check_is_editable_for_undo_redo (const Instances *instances)
   if (! instances->is_editable ()) {
     throw tl::Exception (tl::to_string (tr ("No undo/redo support on non-editable instance lists")));
   }
+  //  As for Shapes: reject a locked cell before the operation is queued. Otherwise
+  //  its rollback fails on the locked cell and the whole undo history is lost.
+  const db::Cell *cp = instances->cell ();
+  if (cp) {
+    cp->check_locked ();
+  }
 }
 
 Instances::Instances (cell_type *cell)

@@ -249,19 +249,19 @@ render_scanline_px (const uint32_t *dp, unsigned int ds, const lay::Bitmap *pbit
   unsigned int px1 = (pixels - 1) / 2;
   unsigned int px2 = (pixels - 1) - px1;
 
+  //  Only the scanlines with content matter: most shapes are thin outlines.
   const uint32_t *ps[16];
-  for (unsigned int p = 0; p < pixels; ++p) {
-    if (y + p < px1) {
-      ps[p] = pbitmap->scanline (0);
-    } else if ((y + p - px1) >= h) {
-      ps[p] = pbitmap->scanline (h - 1);
-    } else {
-      ps[p] = pbitmap->scanline (y + p - px1);
+  unsigned int n = 0;
+  const unsigned int first = y > px1 ? y - px1 : 0, last = std::min (y + px2, h - 1);
+  for (unsigned int l = first; l <= last; ++l) {
+    const uint32_t *sl = pbitmap->scanline (l);
+    if (sl != pbitmap->empty_scanline ()) {
+      ps[n++] = sl;
     }
   }
 
   uint32_t d, dd = 0, dn = 0;
-  for (unsigned int p = 0; p < pixels; ++p) {
+  for (unsigned int p = 0; p < n; ++p) {
     dn |= *(ps[p]++);
   }
 
@@ -272,17 +272,19 @@ render_scanline_px (const uint32_t *dp, unsigned int ds, const lay::Bitmap *pbit
 
     dn = 0;
     if (x > lay::wordlen) {
-      for (unsigned int p = 0; p < pixels; ++p) {
+      for (unsigned int p = 0; p < n; ++p) {
         dn |= *(ps[p]++);
       }
     }
 
     uint32_t d0 = d;
-    for (unsigned int p = 1; p <= px1; ++p) {
-      d |= (d0 >> p) | (dn << (32 - p));
-    }
-    for (unsigned int p = 1; p <= px2; ++p) {
-      d |= (d0 << p) | (dd >> (32 - p));
+    if ((d0 | dn | dd) != 0) {
+      for (unsigned int p = 1; p <= px1; ++p) {
+        d |= (d0 >> p) | (dn << (32 - p));
+      }
+      for (unsigned int p = 1; p <= px2; ++p) {
+        d |= (d0 << p) | (dd >> (32 - p));
+      }
     }
 
     dd = d0;
@@ -428,6 +430,24 @@ render_scanline_cross (const uint32_t *dp, unsigned int ds, const lay::Bitmap *p
     }
 
   }
+}
+
+/**
+ *  @brief Tells whether a wide operation leaves scanline y untouched
+ *  A shape wider than one pixel also shows on the scanlines around its own ones.
+ *  The renderers above limit the width to 31 pixels at most.
+ */
+static bool
+is_empty_around (const lay::Bitmap *pbitmap, unsigned int y, unsigned int h, unsigned int pixels)
+{
+  const unsigned int px = std::min (pixels, (unsigned int) 31) / 2;
+  const unsigned int last = std::min (y + px, h - 1);
+  for (unsigned int l = y > px ? y - px : 0; l <= last; ++l) {
+    if (! pbitmap->is_scanline_empty (l)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 static void create_precursor_bitmaps (const std::vector<lay::ViewOp> &view_ops_in, const std::vector <unsigned int> &vo_map, const std::vector<lay::Bitmap *> &pbitmaps_in, const std::vector<unsigned int> &bm_map, const lay::LineStyles &ls, unsigned int width, unsigned int height, std::map<unsigned int, lay::Bitmap> &precursors, tl::Mutex *mutex)
@@ -590,7 +610,7 @@ bitmaps_to_image (const std::vector<lay::ViewOp> &view_ops_in,
     for (unsigned int i = 0; i < view_ops.size (); ++i) {
 
       const ViewOp &op = view_ops [i];
-      if (op.width () > 1 || (op.width () == 1 && (non_empty_sls [i] & ne_mask) != 0)) {
+      if (op.width () > 1 ? ! is_empty_around (pbitmaps [i], y, height, (unsigned int) op.width ()) : (op.width () == 1 && (non_empty_sls [i] & ne_mask) != 0)) {
 
         const LineStyleInfo &ls_info = ls.style (op.line_style_index ()).scaled (op.width ());
         const DitherPatternInfo &dp_info = dp.pattern (op.dither_index ()).scaled (dpr);
@@ -638,6 +658,16 @@ bitmaps_to_image (const std::vector<lay::ViewOp> &view_ops_in,
 
       unsigned int i = 0;
       for (unsigned int x = 0; x < width; x += 32, ++i) {
+
+        //  nothing to draw here
+        uint32_t any = 0;
+        for (const uint32_t *d = buffer + i; d < dptr_end; d += nwords) {
+          any |= *d;
+        }
+        if (any == 0) {
+          pt += std::min ((unsigned int) 32, width - x);
+          continue;
+        }
 
         tl::color_t y[32];
         if (transparent) {

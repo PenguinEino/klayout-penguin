@@ -734,7 +734,14 @@ EditorOptionsInstPCellParam::apply (lay::Dispatcher *root)
 
   if (ok) {
     root->config_set (cfg_edit_inst_pcell_parameters, param);
+    m_param = param;
   }
+}
+
+bool
+EditorOptionsInstPCellParam::settle (std::string &reason)
+{
+  return ! mp_pcell_parameters.get () || mp_pcell_parameters->settle (reason);
 }
 
 void
@@ -821,10 +828,11 @@ EditorOptionsInstPCellParam::setup (lay::Dispatcher *root)
 
   if (! needs_update) {
     bool ok = false;
-    if (mp_pcell_parameters->get_parameters (&ok) != pv || ! ok) {
-      needs_update = true;
-    }
+    auto current = mp_pcell_parameters->get_parameters (&ok);
+    //  Without a new configuration, a refused entry stays in its field together with the reason
+    needs_update = ok ? current != pv : param != m_param;
   }
+  m_param = param;
 
   try {
     if (needs_update) {

@@ -26,9 +26,17 @@
 #include "edtCommon.h"
 
 #include "layEditorServiceBase.h"
+#include "layMove.h"
 #include "edtEditorHooks.h"
 
 namespace edt {
+
+// Optional script callback, without extending the EditorHooks vtable.
+bool wants_move_veto (EditorHooks *hook);
+bool request_move_veto (EditorHooks *hook, const std::string &tool);
+bool request_binding_veto (EditorHooks *hook, lay::CellViewRef &cv, const std::vector<int> &layers, const std::vector<db::properties_id_type> &ids);
+bool wants_delete_veto (EditorHooks *hook);
+bool request_delete_veto (EditorHooks *hook, const std::vector<lay::ObjectInstPath> &objects);
 
 /**
  *  @brief A service tracking move commands a forwarding them to the editor hooks
@@ -87,13 +95,24 @@ public:
    */
   virtual void edit_cancel ();
 
+  bool preflight (lay::Editables &editables);
+
+  /**
+   *  @brief True after a veto on whole objects, which keeps them on the pointer
+   */
+  bool holding () const { return m_holding; }
+  bool preflight (lay::Editables &editables, lay::SelectionPreflight::Action action, const db::DCplxTrans &tr);
+
 private:
   lay::LayoutViewBase *mp_view;
   tl::weak_collection<edt::EditorHooks> m_editor_hooks;
+  bool m_holding;
 
   void move_cancel ();
   void open_editor_hooks ();
-  void issue_edit_events ();
+  void resume_move ();
+  void issue_edit_events (bool adjust = false);
+  bool check_final_move (lay::Editables &editables, lay::SelectionPreflight::Action action, const db::DCplxTrans &tr);
 };
 
 }

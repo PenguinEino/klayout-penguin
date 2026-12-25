@@ -111,10 +111,13 @@ layer_op<Sh, StableTag>::erase (Shapes *shapes)
     std::vector<bool> done;
     done.resize (m_shapes.size (), false);
 
-    std::sort (m_shapes.begin (), m_shapes.end ());
+    //  The next insert replays m_shapes in its original order. Sorting the
+    //  history itself would reorder the stream after another undo/redo.
+    std::vector<Sh> sorted (m_shapes);
+    std::sort (sorted.begin (), sorted.end ());
 
-    typename std::vector<Sh>::const_iterator s_begin = m_shapes.begin ();
-    typename std::vector<Sh>::const_iterator s_end = m_shapes.end ();
+    typename std::vector<Sh>::const_iterator s_begin = sorted.begin ();
+    typename std::vector<Sh>::const_iterator s_end = sorted.end ();
 
     std::vector<typename db::layer<Sh, StableTag>::iterator> to_erase;
     to_erase.reserve (m_shapes.size ());
@@ -153,7 +156,8 @@ FullLayerOp::insert (Shapes *shapes)
 
     } else if ((*l)->is_same_type (mp_layer)) {
 
-      delete (*l);
+      delete mp_replaced;
+      mp_replaced = *l;
       *l = mp_layer;
       m_owns_layer = false;
       shapes->invalidate_state ();
@@ -173,7 +177,12 @@ FullLayerOp::erase (Shapes *shapes)
 {
   for (tl::vector<LayerBase *>::iterator l = shapes->get_layers ().begin (); l != shapes->get_layers ().end (); ++l) {
     if (*l == mp_layer) {
-      shapes->get_layers ().erase (l);
+      if (mp_replaced) {
+        *l = mp_replaced;
+        mp_replaced = 0;
+      } else {
+        shapes->get_layers ().erase (l);
+      }
       shapes->invalidate_state ();
       m_owns_layer = true;
       break;
@@ -211,6 +220,13 @@ Shapes::check_is_editable_for_undo_redo () const
   if (! is_editable ()) {
     throw tl::Exception (tl::to_string (tr ("No undo/redo support on non-editable shape lists")));
   }
+  //  Reject a locked cell before the operation is queued. Otherwise the queue
+  //  holds a change that never happened, its rollback fails on the locked cell
+  //  and the manager discards the whole undo history.
+  const db::Cell *cp = cell ();
+  if (cp) {
+    cp->check_locked ();
+  }
 }
 
 void
@@ -231,6 +247,12 @@ Shapes::do_insert (const Shapes &d, unsigned int flags)
   //  shortcut for "nothing to do"
   if (d.empty ()) {
     return;
+  }
+
+  //  The fast path below adds the layers before it invalidates the state.
+  const db::Cell *cp = cell ();
+  if (cp) {
+    cp->check_locked ();
   }
 
   if (layout () == d.layout ()) {
@@ -1355,12 +1377,12 @@ Shapes::replace_prop_id (const Sh *pos, db::properties_id_type prop_id)
   if (pos->properties_id () != prop_id) {
     if (manager () && manager ()->transacting ()) {
       check_is_editable_for_undo_redo ();
-      db::layer_op<Sh, db::stable_layer_tag>::queue_or_append (manager (), this, false /*not insert*/, *pos);
+      db::stable_layer_op<Sh>::queue_or_append (manager (), this, false /*not insert*/, *pos);
     }
     invalidate_state ();  //  HINT: must come before the change is done!
     ((Sh *) pos)->properties_id (prop_id);
     if (manager () && manager ()->transacting ()) {
-      db::layer_op<Sh, db::stable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, *pos);
+      db::stable_layer_op<Sh>::queue_or_append (manager (), this, true /*insert*/, *pos, true /*replace*/);
     }
   }
 }
@@ -1371,13 +1393,13 @@ Shapes::replace_prop_id_iter (typename db::object_tag<Sh>, const Iter &iter, db:
 {
   if (manager () && manager ()->transacting ()) {
     check_is_editable_for_undo_redo ();
-    db::layer_op<Sh, db::stable_layer_tag>::queue_or_append (manager (), this, false /*not insert*/, *iter);
+    db::stable_layer_op<Sh>::queue_or_append (manager (), this, false /*not insert*/, *iter);
   }
   db::object_with_properties <Sh> wp (*iter, prop_id);
   invalidate_state ();  //  HINT: must come before the change is done!
   get_layer<Sh, db::stable_layer_tag> ().erase (iter); 
   if (manager () && manager ()->transacting ()) {
-    db::layer_op<db::object_with_properties <Sh>, db::stable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, wp);
+    db::stable_layer_op<db::object_with_properties <Sh>>::queue_or_append (manager (), this, true /*insert*/, wp);
   }
   return shape_type (this, get_layer <db::object_with_properties <Sh>, db::stable_layer_tag> ().insert (wp)); 
 }
@@ -1388,13 +1410,13 @@ Shapes::clear_properties_iter (typename db::object_tag<Sh>, const Iter &iter)
 {
   if (manager () && manager ()->transacting ()) {
     check_is_editable_for_undo_redo ();
-    db::layer_op<db::object_with_properties <Sh>, db::stable_layer_tag>::queue_or_append (manager (), this, false /*not insert*/, *iter);
+    db::stable_layer_op<db::object_with_properties <Sh>>::queue_or_append (manager (), this, false /*not insert*/, *iter);
   }
   Sh wop (*iter);
   invalidate_state ();  //  HINT: must come before the change is done!
   get_layer<db::object_with_properties <Sh>, db::stable_layer_tag> ().erase (iter);
   if (manager () && manager ()->transacting ()) {
-    db::layer_op<Sh, db::stable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, wop);
+    db::stable_layer_op<Sh>::queue_or_append (manager (), this, true /*insert*/, wop);
   }
   return shape_type (this, get_layer <Sh, db::stable_layer_tag> ().insert (wop));
 }
@@ -1450,7 +1472,7 @@ Shapes::replace_member_with_props (typename db::object_tag<Sh> tag, const shape_
 
       if (manager () && manager ()->transacting ()) {
         check_is_editable_for_undo_redo ();
-        db::layer_op<Sh, db::stable_layer_tag>::queue_or_append (manager (), this, false /*not insert*/, *ref.basic_ptr (tag));
+        db::stable_layer_op<Sh>::queue_or_append (manager (), this, false /*not insert*/, *ref.basic_ptr (tag));
       }
 
       invalidate_state ();  //  HINT: must come before the change is done!
@@ -1458,14 +1480,14 @@ Shapes::replace_member_with_props (typename db::object_tag<Sh> tag, const shape_
       get_layer<Sh, db::stable_layer_tag> ().replace (ref.basic_iter (tag), sh);
 
       if (manager () && manager ()->transacting ()) {
-        db::layer_op<Sh, db::stable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, sh);
+        db::stable_layer_op<Sh>::queue_or_append (manager (), this, true /*insert*/, *ref.basic_ptr (tag), true /*replace*/);
       }
 
     } else {
 
       if (manager () && manager ()->transacting ()) {
         check_is_editable_for_undo_redo ();
-        db::layer_op<db::object_with_properties<Sh>, db::stable_layer_tag>::queue_or_append (manager (), this, false /*not insert*/, *ref.basic_ptr (typename db::object_with_properties<Sh>::tag ()));
+        db::stable_layer_op<db::object_with_properties<Sh>>::queue_or_append (manager (), this, false /*not insert*/, *ref.basic_ptr (typename db::object_with_properties<Sh>::tag ()));
       }
 
       invalidate_state ();  //  HINT: must come before the change is done!
@@ -1474,7 +1496,7 @@ Shapes::replace_member_with_props (typename db::object_tag<Sh> tag, const shape_
       get_layer<db::object_with_properties<Sh>, db::stable_layer_tag> ().replace (ref.basic_iter (typename db::object_with_properties<Sh>::tag ()), swp);
 
       if (manager () && manager ()->transacting ()) {
-        db::layer_op<db::object_with_properties<Sh>, db::stable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, swp);
+        db::stable_layer_op<db::object_with_properties<Sh>>::queue_or_append (manager (), this, true /*insert*/, *ref.basic_ptr (typename db::object_with_properties<Sh>::tag ()), true /*replace*/);
       }
 
     }
@@ -1485,7 +1507,7 @@ Shapes::replace_member_with_props (typename db::object_tag<Sh> tag, const shape_
 
       if (manager () && manager ()->transacting ()) {
         check_is_editable_for_undo_redo ();
-        db::layer_op<Sh, db::stable_layer_tag>::queue_or_append (manager (), this, false /*not insert*/, *ref.basic_ptr (tag));
+        db::stable_layer_op<Sh>::queue_or_append (manager (), this, false /*not insert*/, *ref.basic_ptr (tag));
       }
 
       invalidate_state ();  //  HINT: must come before the change is done!
@@ -1497,7 +1519,7 @@ Shapes::replace_member_with_props (typename db::object_tag<Sh> tag, const shape_
         get_layer<Sh, db::stable_layer_tag> ().replace (ref.basic_iter (tag), sh_trans);
 
         if (manager () && manager ()->transacting ()) {
-          db::layer_op<Sh, db::stable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, sh_trans);
+          db::stable_layer_op<Sh>::queue_or_append (manager (), this, true /*insert*/, *ref.basic_ptr (tag), true /*replace*/);
         }
 
       } else {
@@ -1506,7 +1528,7 @@ Shapes::replace_member_with_props (typename db::object_tag<Sh> tag, const shape_
 
         if (manager () && manager ()->transacting ()) {
           check_is_editable_for_undo_redo ();
-          db::layer_op<Sh, db::stable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, sh);
+          db::stable_layer_op<Sh>::queue_or_append (manager (), this, true /*insert*/, *ref.basic_ptr (tag), true /*replace*/);
         }
 
       }
@@ -1515,7 +1537,7 @@ Shapes::replace_member_with_props (typename db::object_tag<Sh> tag, const shape_
 
       if (manager () && manager ()->transacting ()) {
         check_is_editable_for_undo_redo ();
-        db::layer_op<db::object_with_properties<Sh>, db::stable_layer_tag>::queue_or_append (manager (), this, false /*not insert*/, *ref.basic_ptr (typename db::object_with_properties<Sh>::tag ()));
+        db::stable_layer_op<db::object_with_properties<Sh>>::queue_or_append (manager (), this, false /*not insert*/, *ref.basic_ptr (typename db::object_with_properties<Sh>::tag ()));
       }
 
       invalidate_state ();  //  HINT: must come before the change is done!
@@ -1525,7 +1547,7 @@ Shapes::replace_member_with_props (typename db::object_tag<Sh> tag, const shape_
       get_layer<db::object_with_properties<Sh>, db::stable_layer_tag> ().replace (ref.basic_iter (typename db::object_with_properties<Sh>::tag ()), swp);
 
       if (manager () && manager ()->transacting ()) {
-        db::layer_op<db::object_with_properties<Sh>, db::stable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, swp);
+        db::stable_layer_op<db::object_with_properties<Sh>>::queue_or_append (manager (), this, true /*insert*/, *ref.basic_ptr (typename db::object_with_properties<Sh>::tag ()), true /*replace*/);
       }
 
     }

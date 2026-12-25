@@ -29,7 +29,7 @@
 #include "layPlugin.h"
 #include "layProperties.h"
 #include "ui_InstPropertiesPage.h"
-#include "edtService.h"
+#include "edtPropertiesPageUtils.h"
 
 #include <memory>
 
@@ -40,7 +40,7 @@ class PCellParametersPageBase;
 class ChangeApplicator;
 
 class InstPropertiesPage
-  : public lay::PropertiesPage,
+  : public lay::PropertiesPage, public ObjectPropertiesSelection,
     public Ui::InstPropertiesPage,
     public tl::Object
 {
@@ -59,14 +59,13 @@ public:
 
 private:
   virtual void update ();
-  void recompute_selection_ptrs (const std::vector<lay::ObjectInstPath> &new_sel);
   void pcell_parameters_edited ();
+  void pcell_parameters_judged ();
 
 protected:
-  std::vector<EditableSelectionIterator::pointer> m_selection_ptrs;
   std::vector<size_t> m_indexes;
-  edt::Service *mp_service;
   bool m_enable_cb_callback;
+  bool m_change_all;
   db::properties_id_type m_prop_id;
   std::unique_ptr<edt::PCellParametersPageBase> mp_pcell_parameters;
 
@@ -74,6 +73,12 @@ protected:
   virtual void apply (bool commit);
   virtual void apply_to_all (bool relative, bool commit);
   virtual bool can_apply_to_all () const;
+  virtual void set_change_all (bool change_all);
+  virtual void judge ();
+  virtual bool usable () const;
+  virtual bool has_typed () const;
+  std::map<std::string, tl::Variant> modified_parameters (const std::vector<tl::Variant> &param) const;
+  void check_others (const std::vector<tl::Variant> &param) const;
   void do_apply (bool current_only, bool relative);
   virtual ChangeApplicator *create_applicator (db::Cell &cell, const db::Instance &inst, double dbu);
 

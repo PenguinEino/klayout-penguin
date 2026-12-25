@@ -275,6 +275,18 @@ struct layer
     return *ncpos;
   }
 
+  //  Editable layer history uses the stable vector's physical indices.
+  const typename box_tree_type::obj_vector_type &objects () const
+  {
+    return m_box_tree.objects ();
+  }
+
+  void restore (size_t index, const Sh &sh)
+  {
+    m_bbox_dirty = m_tree_dirty = true;
+    m_box_tree.restore (index, sh);
+  }
+
   /**
    *  @brief Erasing of an element
    *

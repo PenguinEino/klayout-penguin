@@ -23,17 +23,152 @@
 #if defined(HAVE_QT)
 
 #include "edtPropertiesPageUtils.h"
+#include "edtPCellParametersPageBase.h"
 
 #include "dbShapes.h"
 #include "dbLayout.h"
 #include "dbLibrary.h"
 #include "dbPCellDeclaration.h"
 #include "layBusy.h"
+#include "layLayoutViewBase.h"
 
 #include <QLineEdit>
+#include <memory>
 
 namespace edt
 {
+
+ObjectPropertiesSelection::ObjectPropertiesSelection (edt::Service *service)
+  : mp_service (service)
+{
+  m_selection_ptrs.reserve (service->selection_size ());
+  for (auto s = service->begin_selection (); ! s.at_end (); ++s) {
+    m_selection_ptrs.push_back (s.operator-> ());
+  }
+}
+
+void
+ObjectPropertiesSelection::recompute_selection_ptrs (const std::vector<lay::ObjectInstPath> &new_sel)
+{
+  std::map<lay::ObjectInstPath, EditableSelectionIterator::pointer> ptrs;
+
+  for (EditableSelectionIterator pos = mp_service->begin_selection (); ! pos.at_end (); ++pos) {
+    ptrs.insert (std::make_pair (*pos, pos.operator-> ()));
+  }
+
+  m_selection_ptrs.clear ();
+  for (std::vector<lay::ObjectInstPath>::const_iterator s = new_sel.begin (); s != new_sel.end (); ++s) {
+    std::map<lay::ObjectInstPath, EditableSelectionIterator::pointer>::const_iterator pm = ptrs.find (*s);
+    tl_assert (pm != ptrs.end ());
+    m_selection_ptrs.push_back (pm->second);
+  }
+}
+
+// Look up the exact geometry and property ID. Even one selected object can
+// have an indistinguishable unselected twin, so never take just the first hit.
+static db::Shape
+unique_shape (const db::Shapes &shapes, const db::Shape &original, const db::Shape &preferred)
+{
+  db::Shapes value (true);
+  value.insert (original);
+  db::Shape match;
+  bool ambiguous = false;
+  for (auto s = shapes.begin_touching (original.bbox (), db::ShapeIterator::All); ! s.at_end (); ++s) {
+    if (! value.find (*s).is_null ()) {
+      if (*s == preferred) {
+        return *s;
+      }
+      ambiguous |= ! match.is_null ();
+      match = *s;
+    }
+  }
+  return ambiguous ? db::Shape () : match;
+}
+
+std::function<bool ()>
+ObjectPropertiesSelection::save_selection ()
+{
+  return save_selection (false);
+}
+
+std::function<bool ()>
+ObjectPropertiesSelection::save_selection (bool prefer_original)
+{
+  // Undo may reinsert an object into a different slot, or reuse its slot
+  // for another object. Keep values, properties and page order across commit.
+  struct Snapshot
+  {
+    db::Shapes shapes {true};
+    std::vector<db::CellInstArrayWithProperties> instances;
+    std::vector<lay::ObjectInstPath> paths;
+    std::vector<db::Shape> preferred;
+  };
+  auto saved = std::make_shared<Snapshot> ();
+  for (auto pos : m_selection_ptrs) {
+    saved->paths.push_back (*pos);
+    if (! pos->is_cell_inst ()) {
+      saved->preferred.push_back (prefer_original ? pos->shape () : db::Shape ());
+      saved->paths.back ().set_shape (saved->shapes.insert (pos->shape ()));
+    }
+    for (auto i = pos->begin (); i != pos->end (); ++i) {
+      saved->instances.emplace_back (i->inst_ptr.cell_inst (), i->inst_ptr.prop_id ());
+    }
+  }
+
+  return [this, saved, prefer_original] () {
+    auto preferred = saved->preferred.begin ();
+    auto inst = saved->instances.begin ();
+    for (auto &path : saved->paths) {
+      const auto &cv = mp_service->view ()->cellview (path.cv_index ());
+      if (! cv.is_valid ()) {
+        return false;
+      }
+      const auto &layout = cv->layout ();
+      auto ci = path.topcell ();
+      for (auto i = path.begin (); i != path.end (); ++i, ++inst) {
+        if (! layout.is_valid_cell_index (ci)) {
+          return false;
+        }
+        db::Instance match;
+        bool ambiguous = false;
+        for (auto candidate = layout.cell (ci).begin (); ! candidate.at_end (); ++candidate) {
+          if (candidate->cell_inst () == *inst && candidate->prop_id () == inst->properties_id ()) {
+            // On veto, prefer the untouched slot only after matching its
+            // value. Never dereference a borrowed pre-replay handle.
+            if (prefer_original && *candidate == i->inst_ptr) {
+              match = *candidate;
+              ambiguous = false;
+              break;
+            }
+            ambiguous |= ! match.is_null ();
+            match = *candidate;
+          }
+        }
+        if (ambiguous || match.is_null ()) {
+          return false;
+        }
+        i->inst_ptr = match;
+        ci = match.cell_index ();
+      }
+      if (! path.is_cell_inst ()) {
+        if (! layout.is_valid_cell_index (ci) || (! layout.is_valid_layer (path.layer ()) && path.layer () != layout.guiding_shape_layer ())) {
+          return false;
+        }
+        auto shape = unique_shape (layout.cell (ci).shapes (path.layer ()), path.shape (), *preferred++);
+        if (shape.is_null ()) {
+          return false;
+        }
+        path.set_shape (shape);
+      }
+    }
+    mp_service->set_selection (saved->paths.begin (), saved->paths.end ());
+    if (mp_service->selection_size () != saved->paths.size ()) {
+      return false;
+    }
+    recompute_selection_ptrs (saved->paths);
+    return true;
+  };
+}
 
 // -------------------------------------------------------------------------
 //  CombinedChangeApplicator implementation
@@ -657,6 +792,46 @@ ChangeTargetPCellApplicator::ChangeTargetPCellApplicator (db::pcell_id_type pcel
   : m_pcell_id (pcell_id), m_apply_new_id (apply_new_id), mp_new_lib (new_lib), m_apply_new_lib (apply_new_lib), m_modified_parameters (modified_parameters)
 {
   //  .. nothing yet ..
+}
+
+void
+ChangeTargetPCellApplicator::check_inst (const db::Cell &cell, const db::Instance &instance) const
+{
+  //  A change of the PCell itself maps the parameters by their names. They are not entries for it.
+  if (! cell.layout () || m_apply_new_id || m_apply_new_lib) {
+    return;
+  }
+
+  const db::Layout *layout = cell.layout ();
+  std::pair<bool, db::pcell_id_type> pci = layout->is_pcell_instance (instance.cell_index ());
+  if (! pci.first) {
+    return;
+  }
+
+  const db::Library *lib = layout->defining_library (instance.cell_index ()).first;
+  const db::PCellDeclaration *decl = (lib ? &lib->layout () : layout)->pcell_declaration (pci.second);
+  if (! decl || ! decl->layout ()) {
+    return;
+  }
+
+  std::map<std::string, tl::Variant> named_parameters = layout->get_named_pcell_parameters (instance.cell_index ());
+  std::vector<bool> entered;
+  for (auto p = decl->parameter_declarations ().begin (); p != decl->parameter_declarations ().end (); ++p) {
+    auto m = m_modified_parameters.find (p->get_name ());
+    entered.push_back (m != m_modified_parameters.end ());
+    if (entered.back ()) {
+      named_parameters [m->first] = m->second;
+    }
+  }
+
+  db::pcell_parameters_type before = decl->map_parameters (named_parameters);
+  db::pcell_parameters_type after = before;
+  decl->coerce_parameters (*decl->layout (), after);
+
+  std::string reason = refused_pcell_entry (*decl, before, after, entered);
+  if (! reason.empty ()) {
+    throw tl::Exception (decl->name () + ": " + reason);
+  }
 }
 
 db::Instance

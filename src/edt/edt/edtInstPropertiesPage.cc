@@ -27,7 +27,6 @@
 #include "dbLibraryProxy.h"
 #include "dbPCellVariant.h"
 #include "edtInstPropertiesPage.h"
-#include "edtPropertiesPageUtils.h"
 #include "edtPCellParametersPage.h"
 #include "edtDialogs.h"
 #include "layDialogs.h"
@@ -103,13 +102,8 @@ static bool is_orthogonal (const db::DVector &rv, const db::DVector &cv)
 }
 
 InstPropertiesPage::InstPropertiesPage (edt::Service *service, db::Manager *manager, QWidget *parent)
-  : lay::PropertiesPage (parent, manager, service), mp_service (service), m_enable_cb_callback (true), mp_pcell_parameters ()
+  : lay::PropertiesPage (parent, manager, service), ObjectPropertiesSelection (service), m_enable_cb_callback (true), m_change_all (false), mp_pcell_parameters ()
 {
-  m_selection_ptrs.reserve (service->selection_size ());
-  for (EditableSelectionIterator s = service->begin_selection (); ! s.at_end (); ++s) {
-    m_selection_ptrs.push_back (s.operator-> ());
-  }
-
   std::sort (m_selection_ptrs.begin (), m_selection_ptrs.end (), SelectionPtrSort (service));
 
   m_prop_id = 0;
@@ -526,6 +520,7 @@ InstPropertiesPage::create_applicator (db::Cell & /*cell*/, const db::Instance &
 
   bool has_error = false;
   bool has_pcell_error = false;
+  std::string pcell_error;
 
   std::unique_ptr<CombinedChangeApplicator> appl (new CombinedChangeApplicator ());
 
@@ -621,20 +616,9 @@ InstPropertiesPage::create_applicator (db::Cell & /*cell*/, const db::Instance &
 
       bool adjust_pcell_id = layout->pcell_declaration (pci.second)->name () != current_layout->pcell_declaration (current_pci.second)->name ();
 
-      std::map<std::string, tl::Variant> modified_param_by_name;
-
       tl_assert (mp_pcell_parameters.get () != 0);
 
-      std::vector<tl::Variant> param = mp_pcell_parameters->get_parameters (0);
-      std::vector<tl::Variant> initial_param = mp_pcell_parameters->initial_parameters ();
-
-      const std::vector<db::PCellParameterDeclaration> &pcp = mp_pcell_parameters->pcell_decl ()->parameter_declarations ();
-      for (std::vector<db::PCellParameterDeclaration>::const_iterator pd = pcp.begin (); pd != pcp.end (); ++pd) {
-        unsigned int index = pd - pcp.begin ();
-        if (index < param.size () && index < initial_param.size () && param [index] != initial_param [index]) {
-          modified_param_by_name.insert (std::make_pair (pd->get_name (), param [index]));
-        }
-      }
+      std::map<std::string, tl::Variant> modified_param_by_name = modified_parameters (mp_pcell_parameters->get_parameters (0));
 
       if (adjust_pcell_id || lib != current_lib || ! modified_param_by_name.empty ()) {
         appl->add (new ChangeTargetPCellApplicator (pci.second, adjust_pcell_id, lib, lib != current_lib, modified_param_by_name));
@@ -649,8 +633,9 @@ InstPropertiesPage::create_applicator (db::Cell & /*cell*/, const db::Instance &
 
     }
 
-  } catch (tl::Exception &) {
+  } catch (tl::Exception &ex) {
     has_pcell_error = true;
+    pcell_error = ex.msg ();
   }
 
   double x = 0.0, y = 0.0;
@@ -797,30 +782,13 @@ InstPropertiesPage::create_applicator (db::Cell & /*cell*/, const db::Instance &
   } else if (has_error) {
     throw tl::Exception (tl::to_string (tr ("At least one value is not correct - see hightlighted entry fields")));
   } else if (has_pcell_error) {
-    throw tl::Exception (tl::to_string (tr ("At least one PCell parameter is not correct - see hightlighted entry fields or the PCell error indicator")));
+    throw tl::Exception (pcell_error);
   }
 
   return appl.release ();
 }
 
 void
-InstPropertiesPage::recompute_selection_ptrs (const std::vector<lay::ObjectInstPath> &new_sel)
-{
-  std::map<lay::ObjectInstPath, EditableSelectionIterator::pointer> ptrs;
-
-  for (EditableSelectionIterator pos = mp_service->begin_selection (); ! pos.at_end (); ++pos) {
-    ptrs.insert (std::make_pair (*pos, pos.operator -> ()));
-  }
-
-  m_selection_ptrs.clear ();
-  for (std::vector<lay::ObjectInstPath>::const_iterator s = new_sel.begin (); s != new_sel.end (); ++s) {
-    std::map<lay::ObjectInstPath, EditableSelectionIterator::pointer>::const_iterator pm = ptrs.find (*s);
-    tl_assert (pm != ptrs.end ());
-    m_selection_ptrs.push_back (pm->second);
-  }
-}
-
-void 
 InstPropertiesPage::do_apply (bool current_only, bool relative)
 {
   if (m_indexes.empty ()) {
@@ -1052,6 +1020,8 @@ InstPropertiesPage::update_pcell_parameters ()
       mp_pcell_parameters->set_parent (pcell_tab);
       mp_pcell_parameters->setup (mp_service->view (), mp_service->view ()->dispatcher (), pos->cv_index (), pcell_decl, parameters);
       mp_pcell_parameters->edited.add (this, &InstPropertiesPage::pcell_parameters_edited);
+      mp_pcell_parameters->judged.add (this, &InstPropertiesPage::pcell_parameters_judged);
+      mp_pcell_parameters->check_others = [this] (const std::vector<tl::Variant> &param) { check_others (param); };
 
       pcell_tab->layout ()->addWidget (mp_pcell_parameters->page_widget ());
 
@@ -1073,6 +1043,94 @@ InstPropertiesPage::update_pcell_parameters ()
 
   }
 
+  emit judged ();
+
+}
+
+void
+InstPropertiesPage::pcell_parameters_judged ()
+{
+  emit judged ();
+}
+
+void
+InstPropertiesPage::set_change_all (bool change_all)
+{
+  if (change_all != m_change_all) {
+    m_change_all = change_all;
+    judge ();
+  }
+}
+
+void
+InstPropertiesPage::judge ()
+{
+  if (mp_pcell_parameters.get ()) {
+    mp_pcell_parameters->judge ();
+  }
+}
+
+bool
+InstPropertiesPage::usable () const
+{
+  return ! mp_pcell_parameters.get () || mp_pcell_parameters->usable ();
+}
+
+bool
+InstPropertiesPage::has_typed () const
+{
+  return mp_pcell_parameters.get () && mp_pcell_parameters->has_typed ();
+}
+
+std::map<std::string, tl::Variant>
+InstPropertiesPage::modified_parameters (const std::vector<tl::Variant> &param) const
+{
+  std::map<std::string, tl::Variant> modified;
+  std::vector<tl::Variant> initial_param = mp_pcell_parameters->initial_parameters ();
+  const std::vector<db::PCellParameterDeclaration> &pcp = mp_pcell_parameters->pcell_decl ()->parameter_declarations ();
+  for (size_t i = 0; i < pcp.size () && i < param.size () && i < initial_param.size (); ++i) {
+    if (param [i] != initial_param [i]) {
+      modified.insert (std::make_pair (pcp [i].get_name (), param [i]));
+    }
+  }
+  return modified;
+}
+
+/**
+ *  @brief Throws an exception if another of the selected devices can't have the modified parameters
+ */
+void
+InstPropertiesPage::check_others (const std::vector<tl::Variant> &param) const
+{
+  if (! m_change_all || m_indexes.size () < 2) {
+    return;
+  }
+
+  EditableSelectionIterator::pointer current = m_selection_ptrs [m_indexes.front ()];
+  const db::Layout &layout = mp_service->view ()->cellview (current->cv_index ())->layout ();
+
+  //  A change of the PCell itself maps the parameters by their names. They are not entries for the others.
+  db::cell_index_type ci = current->back ().inst_ptr.cell_index ();
+  std::pair<bool, db::pcell_id_type> pci = layout.is_pcell_instance (ci);
+  const db::Library *lib = layout.defining_library (ci).first;
+  if (! pci.first || (lib ? &lib->layout () : &layout)->pcell_declaration (pci.second) != mp_pcell_parameters->pcell_decl ()) {
+    return;
+  }
+
+  std::map<std::string, tl::Variant> modified = modified_parameters (param);
+  if (modified.empty ()) {
+    return;
+  }
+
+  ChangeTargetPCellApplicator applicator (0, false, 0, false, modified);
+  std::set<db::cell_index_type> seen;
+  seen.insert (ci);
+  for (auto i = m_indexes.begin (); i != m_indexes.end (); ++i) {
+    EditableSelectionIterator::pointer pos = m_selection_ptrs [*i];
+    if (pos->cv_index () == current->cv_index () && seen.insert (pos->back ().inst_ptr.cell_index ()).second) {
+      applicator.check_inst (layout.cell (pos->cell_index ()), pos->back ().inst_ptr);
+    }
+  }
 }
 
 void

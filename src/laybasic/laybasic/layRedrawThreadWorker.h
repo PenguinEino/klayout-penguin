@@ -27,6 +27,7 @@
 #include "dbLayout.h"
 #include "layLayoutViewBase.h"
 #include "tlThreadedWorkers.h"
+#include "tlThreads.h"
 #include "tlTimer.h"
 
 #include <memory>
@@ -288,6 +289,9 @@ private:
   unsigned int m_test_count;
   tl::Clock m_clock;
   std::unique_ptr<lay::Renderer> mp_renderer;
+  bool m_ready;
+  tl::Mutex m_ready_lock;
+  tl::WaitCondition m_ready_condition;
 };
 
 }

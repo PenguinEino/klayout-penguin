@@ -29,7 +29,7 @@
 #include "layPlugin.h"
 #include "layProperties.h"
 #include "layWidgets.h"
-#include "edtService.h"
+#include "edtPropertiesPageUtils.h"
 #include "ui_PolygonPropertiesPage.h"
 #include "ui_BoxPropertiesPage.h"
 #include "ui_PointPropertiesPage.h"
@@ -43,7 +43,7 @@ namespace edt
 class ChangeApplicator;
 
 class ShapePropertiesPage
-  : public lay::PropertiesPage
+  : public lay::PropertiesPage, public ObjectPropertiesSelection
 {
 Q_OBJECT
 
@@ -69,14 +69,11 @@ private:
   virtual void apply_to_all (bool relative, bool commit);
   virtual bool can_apply_to_all () const;
   void do_apply (bool current_only, bool relative, bool commit);
-  void recompute_selection_ptrs (const std::vector<lay::ObjectInstPath> &new_sel);
   void apply_change (const ChangeApplicator *applicator, unsigned int cv_index, bool current_only, bool relative, bool commit);
 
 protected:
   std::string m_description;
-  std::vector<EditableSelectionIterator::pointer> m_selection_ptrs;
   std::vector<size_t> m_indexes;
-  edt::Service *mp_service;
   bool m_enable_cb_callback;
   db::properties_id_type m_prop_id;
 

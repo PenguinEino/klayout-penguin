@@ -26,6 +26,7 @@
 #include "gsiEnums.h"
 #include "rdb.h"
 #include "layLayoutViewBase.h"
+#include "layLayoutCanvas.h"
 #include "layDitherPattern.h"
 #include "layLineStyles.h"
 #include "layMarker.h"
@@ -157,6 +158,13 @@ static void transaction (lay::LayoutViewBase *view, const std::string &desc)
 static void commit (lay::LayoutViewBase *view)
 {
   view->manager ()->commit ();
+}
+
+static void cancel_transaction (lay::LayoutViewBase *view)
+{
+  if (view->manager () && view->manager ()->transacting ()) {
+    view->manager ()->cancel ();
+  }
 }
 
 static void clear_transactions (lay::LayoutViewBase *view)
@@ -322,6 +330,25 @@ static void save_as2 (lay::LayoutViewBase *view, unsigned int index, const std::
   //  because set_format_from_name always returns true now, we ignore the gzip option -
   //  it's probably used only in that context.
   view->save_as (index, filename, tl::OutputStream::OM_Auto, options, true, 0);
+}
+
+static void set_spotlight (lay::LayoutViewBase *view, const std::vector<db::DPolygon> &lit, unsigned int color, unsigned int percent)
+{
+  view->canvas ()->set_spotlight (lit, tl::Color (color), percent);
+}
+
+static void set_layer_focus (lay::LayoutViewBase *view, const std::vector<db::LayerProperties> &layers, unsigned int percent)
+{
+  std::set<std::pair<int, int> > lit;
+  for (auto l = layers.begin (); l != layers.end (); ++l) {
+    lit.insert (std::make_pair (l->layer, l->datatype));
+  }
+  view->set_layer_focus (lit, percent);
+}
+
+static unsigned int spotlight (const lay::LayoutViewBase *view)
+{
+  return view->canvas ()->spotlight ();
 }
 
 static tl::PixelBuffer get_pixels_with_options (lay::LayoutViewBase *view, unsigned int width, unsigned int height, int linewidth, int oversampling, double resolution, const db::DBox &target_box)
@@ -925,6 +952,40 @@ LAYBASIC_PUBLIC Class<lay::LayoutViewBase> decl_LayoutViewBase (decl_Dispatcher,
     "@brief Sets the viewport to the given box\n"
     "\n"
     "@param box The box to which to set the view in micron coordinates\n"
+  ) +
+  gsi::method_ext ("set_spotlight", &set_spotlight, gsi::arg ("lit"), gsi::arg ("color"), gsi::arg ("percent"),
+    "@brief Dims the layout outside the given polygons\n"
+    "\n"
+    "@param lit The area that keeps its brightness, in micron coordinates. The polygons may overlap.\n"
+    "@param color The RGB color towards which everything else is blended\n"
+    "@param percent The strength. 0 removes the effect and 100 hides the layout.\n"
+    "\n"
+    "Markers, rulers and rubber bands are painted on top and are not dimmed. This is a display state of "
+    "the canvas. It changes neither the configuration nor the layer properties, the layout or the undo "
+    "history. The area is attached to the layout and follows pan and zoom. Monochrome images ignore it.\n"
+    "\n"
+    "This method has been introduced by KLayout Penguin.\n"
+  ) +
+  gsi::method_ext ("spotlight", &spotlight,
+    "@brief Gets the strength given to \\set_spotlight or 0 if there is no dimming\n"
+    "\n"
+    "This method has been introduced by KLayout Penguin.\n"
+  ) +
+  gsi::method_ext ("set_layer_focus", &set_layer_focus, gsi::arg ("layers"), gsi::arg ("percent"),
+    "@brief Dims or hides all layers but the given ones\n"
+    "\n"
+    "@param layers The layers that keep their brightness, identified by layer and datatype\n"
+    "@param percent The strength. 0 removes the effect and 100 hides the other layers.\n"
+    "\n"
+    "This is a display state of the view. It changes neither the layer properties nor the configuration, "
+    "the layout or the undo history. Layers that are invisible stay invisible.\n"
+    "\n"
+    "This method has been introduced by KLayout Penguin.\n"
+  ) +
+  gsi::method ("layer_focus", &lay::LayoutViewBase::layer_focus,
+    "@brief Gets the strength given to \\set_layer_focus or 0 if there is no focus\n"
+    "\n"
+    "This method has been introduced by KLayout Penguin.\n"
   ) +
   gsi::method ("zoom_in", static_cast<void (lay::LayoutViewBase::*) ()> (&lay::LayoutViewBase::zoom_in),
     "@brief Zooms in somewhat"
@@ -1722,6 +1783,9 @@ LAYBASIC_PUBLIC Class<lay::LayoutViewBase> decl_LayoutViewBase (decl_Dispatcher,
     "Before version 0.25 this event was based on the observer pattern obsolete now. The corresponding methods "
     "(add_file_open_observer/remove_file_open_observer) have been removed in 0.25.\n"
   ) +
+  gsi::event ("on_geometry_changed", &lay::LayoutViewBase::geom_changed_event,
+    "@brief Signals that the geometry snapshot needs refreshing. Defer extraction until the edit completes."
+  ) +
   gsi::event ("on_viewport_changed", static_cast<tl::Event (lay::LayoutViewBase::*)> (&lay::LayoutViewBase::viewport_changed_event),
     "@brief An event indicating that the viewport (the visible rectangle) has changed\n"
     "\n"
@@ -1970,6 +2034,7 @@ LAYBASIC_PUBLIC Class<lay::LayoutViewBase> decl_LayoutViewBase (decl_Dispatcher,
     "\n"
     "This method was introduced in version 0.16."
   ) +
+  gsi::method_ext ("cancel_transaction", &cancel_transaction, "@brief Rolls back the pending transaction.") +
   gsi::method_ext ("clear_transactions", &gsi::clear_transactions,
     "@brief Clears all transactions\n"
     "\n"

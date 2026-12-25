@@ -22,6 +22,8 @@
 
 
 #include "dbNetTracerIO.h"
+#include "dbEditGuard.h"
+#include "dbManager.h"
 
 #include "layNetTracerDialog.h"
 #include "layNetTracerConfig.h"
@@ -1515,37 +1517,65 @@ BEGIN_PROTECTED
         throw tl::Exception (tl::to_string (QObject::tr ("No cell was specified")));
       }
 
-      //  Clear undo buffers if layout is created.
-      view ()->manager ()->clear ();
+      //  Clear undo buffers if layout is created, unless a guard has to inspect the result.
+      db::Manager *manager = view ()->manager ();
+      bool guarded = db::EditGuard::attached (manager);
+      db::Manager::transaction_id_t transaction_id = 0;
+      if (guarded) {
+        if (! manager->is_enabled ()) {
+          throw tl::Exception (tl::to_string (QObject::tr ("Protected edits require undo buffering")));
+        }
+        transaction_id = manager->transaction (tl::to_string (QObject::tr ("Export net")));
+      } else {
+        manager->clear ();
+      }
 
-      m_export_cell_name = tl::to_string (cell_name);
-      std::pair<bool, db::cell_index_type> cbn = cv->layout ().cell_by_name (m_export_cell_name.c_str ());
-      if (! cbn.first) {
-        cbn.second = cv->layout ().add_cell (m_export_cell_name.c_str ());
-      } 
+      std::pair<bool, db::cell_index_type> cbn;
 
-      db::Cell &export_cell = cv->layout ().cell (cbn.second);
+      try {
 
-      for (QList<QListWidgetItem *>::const_iterator item = selected_items.begin (); item != selected_items.end (); ++item) {
+        m_export_cell_name = tl::to_string (cell_name);
+        cbn = cv->layout ().cell_by_name (m_export_cell_name.c_str ());
+        if (! cbn.first) {
+          cbn.second = cv->layout ().add_cell (m_export_cell_name.c_str ());
+        }
 
-        int item_index = net_list->row (*item);
-        if (item_index >= 0 && item_index < int (mp_nets.size ())) {
+        db::Cell &export_cell = cv->layout ().cell (cbn.second);
 
-          std::vector<unsigned int> new_layers = mp_nets[item_index]->export_net (cv->layout (), export_cell);
+        for (QList<QListWidgetItem *>::const_iterator item = selected_items.begin (); item != selected_items.end (); ++item) {
 
-          //  Add a new entries in the layer list
-          for (std::vector<unsigned int>::const_iterator l = new_layers.begin (); l != new_layers.end (); ++l) {
-            lay::LayerProperties props;
-            props.set_source (lay::ParsedLayerSource (cv->layout ().get_properties (*l), cv_index));
-            view ()->init_layer_properties (props);
-            view ()->insert_layer (view ()->end_layers (), props);
+          int item_index = net_list->row (*item);
+          if (item_index >= 0 && item_index < int (mp_nets.size ())) {
+
+            std::vector<unsigned int> new_layers = mp_nets[item_index]->export_net (cv->layout (), export_cell);
+
+            //  Add a new entries in the layer list
+            for (std::vector<unsigned int>::const_iterator l = new_layers.begin (); l != new_layers.end (); ++l) {
+              lay::LayerProperties props;
+              props.set_source (lay::ParsedLayerSource (cv->layout ().get_properties (*l), cv_index));
+              view ()->init_layer_properties (props);
+              view ()->insert_layer (view ()->end_layers (), props);
+            }
+
           }
 
         }
 
+        if (guarded) {
+          manager->commit ();
+        }
+
+      } catch (...) {
+        if (guarded && manager->transacting ()) {
+          manager->cancel ();
+        }
+        throw;
       }
 
-      view ()->select_cell (export_cell.cell_index (), view ()->active_cellview_index ());
+      //  Stay in the current cell if the guard has rolled the export back
+      if (! guarded || manager->transaction_id_for_undo () == transaction_id) {
+        view ()->select_cell (cbn.second, view ()->active_cellview_index ());
+      }
 
     }
 

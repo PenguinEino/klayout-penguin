@@ -42,6 +42,8 @@ public:
   virtual std::vector<lay::PropertiesPage *> properties_pages (db::Manager *manager, QWidget *parent);
 #endif
   virtual void do_delete ();
+  virtual void do_redo ();
+  virtual bool can_redo_step () const;
   virtual void do_begin_edit (const db::DPoint &p);
   virtual void do_mouse_move (const db::DPoint &p);
   virtual void do_mouse_move_inactive (const db::DPoint &p);
@@ -56,11 +58,29 @@ private:
   bool m_closure_set;
   db::DPoint m_closure;
   db::DPoint m_last;
+  db::DPoint m_before_click;  //  "m_last" before the latest click
+  double m_keeps;  //  See keeps_points
+  int m_axis;  //  The edge to the pointer of an orthogonal drawing: 0 horizontal, 1 vertical, -1 not decided
+  bool m_open;  //  An orthogonal drawing that no single corner closes
 
+  //  The input before and after each corner, for Undo and Redo while drawing
+  struct State
+  {
+    std::vector <db::DPoint> points;
+    db::DPoint last, before_click;
+  };
+
+  std::vector <State> m_undo, m_redo;
+
+  State state () const;
+  void restore (const State &state);
   void update_marker ();
   db::Polygon get_polygon (bool editing) const;
   void add_closure ();
+  bool constrain_last_point ();
+  bool veto_last_point ();
   void set_last_point (const db::DPoint &p);
+  db::DPoint straight (const db::DPoint &p, double apart);
 };
 
 }

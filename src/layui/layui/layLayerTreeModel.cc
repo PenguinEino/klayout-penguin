@@ -33,6 +33,7 @@
 #include <QModelIndex>
 #include <QString>
 #include <QFontInfo>
+#include <QCache>
 
 #include <string.h>
 
@@ -178,13 +179,34 @@ EmptyWithinViewCache::determine_empty_layers (const db::Layout *layout, unsigned
 // --------------------------------------------------------------------
 //  LayerTreeModel implementation
 
+namespace {
+
+struct LayerIcon
+{
+  QImage image;
+  double dpr;
+  QIcon icon;
+};
+
+// Keep the exported LayerTreeModel layout compatible with prebuilt plugins.
+// A private child lives exactly as long as the model that paints these icons.
+class LayerIcons : public QObject
+{
+public:
+  explicit LayerIcons (LayerTreeModel *model) : QObject (model) { }
+
+  QCache<unsigned int, LayerIcon> icons;
+};
+
+}
+
 LayerTreeModel::LayerTreeModel (QWidget *parent, lay::LayoutViewBase *view)
   : QAbstractItemModel (parent), 
     mp_parent (parent), mp_view (view), m_filter_mode (false), m_id_start (0), m_id_end (0),
     m_phase ((unsigned int) -1),
     m_test_shapes_in_view (false), m_hide_empty_layers (false)
 {
-  // .. nothing yet ..
+  new LayerIcons (this);
 }
 
 LayerTreeModel::~LayerTreeModel ()
@@ -620,15 +642,20 @@ LayerTreeModel::empty_within_view_predicate (const QModelIndex &index) const
   }
 }
 
-QIcon
-LayerTreeModel::icon_for_layer (const lay::LayerPropertiesConstIterator &iter, lay::LayoutViewBase *view, unsigned int w, unsigned int h, double dpr, unsigned int di_off, bool no_state)
+static QIcon
+layer_icon (QImage img, double dpr)
 {
-  QImage img = view->icon_for_layer (iter, w, h, dpr, di_off, no_state).to_image_copy ();
   QPixmap pixmap = QPixmap::fromImage (std::move (img));
 #if QT_VERSION >= 0x050000
   pixmap.setDevicePixelRatio (dpr);
 #endif
   return QIcon (pixmap);
+}
+
+QIcon
+LayerTreeModel::icon_for_layer (const lay::LayerPropertiesConstIterator &iter, lay::LayoutViewBase *view, unsigned int w, unsigned int h, double dpr, unsigned int di_off, bool no_state)
+{
+  return layer_icon (view->icon_for_layer (iter, w, h, dpr, di_off, no_state).to_image_copy (), dpr);
 }
 
 QSize
@@ -691,7 +718,22 @@ LayerTreeModel::data (const QModelIndex &index, int role) const
 #else
           double dpr = 1.0;
 #endif
-          return QVariant (icon_for_layer (iter, mp_view, is.width (), is.height (), dpr, di_off));
+          // Recreating an identical QIcon on every repaint fills Qt's global
+          // pixmap cache with distinct keys. Compare the actual pixels so that
+          // view state, layer edits and animation still update immediately.
+          QImage img = mp_view->icon_for_layer (iter, is.width (), is.height (), dpr, di_off).to_image_copy ();
+          for (QObject *child : children ()) {
+            if (LayerIcons *cache = dynamic_cast<LayerIcons *> (child)) {
+              const LayerIcon *cached = cache->icons.object (iter->id ());
+              if (cached && cached->dpr == dpr && cached->image == img) {
+                return QVariant (cached->icon);
+              }
+              QIcon icon = layer_icon (img, dpr);
+              cache->icons.insert (iter->id (), new LayerIcon {img, dpr, icon});
+              return QVariant (icon);
+            }
+          }
+          return QVariant (layer_icon (std::move (img), dpr));
         } else {
           return QVariant (QIcon ());
         }

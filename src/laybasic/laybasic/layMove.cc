@@ -27,6 +27,9 @@
 #include "layEditorOptionsPage.h"
 #include "laySelector.h"
 #include "laybasicConfig.h"
+#include "dbEditGuard.h"
+
+#include <limits>
 
 namespace lay
 {
@@ -37,6 +40,153 @@ LAYBASIC_PUBLIC std::string move_distance_setter_name ("move-distance");
 
 // -------------------------------------------------------------
 //  MoveService implementation
+
+class PlacementMoveService : public MoveService
+{
+public:
+  explicit PlacementMoveService (lay::LayoutViewBase *view) : MoveService (view), moved (false), held (false)
+  {
+    view->cellview_about_to_change_event.add (this, &PlacementMoveService::cell_changing);
+    view->cellviews_about_to_change_event.add (this, &PlacementMoveService::invalidate);
+    view->active_cellview_changed_event.add (this, &PlacementMoveService::invalidate);
+    view->geom_changed_event.add (this, &PlacementMoveService::invalidate);
+    view->hier_changed_event.add (this, &PlacementMoveService::invalidate);
+  }
+
+  void cell_changing (int) { invalidate (); }
+  void edit_cancel () override { invalidate (); }
+
+  void invalidate ()
+  {
+    if (paste) {
+      ui ()->drag_cancel ();
+    }
+  }
+
+  std::unique_ptr<DeferredPaste> paste;
+  db::DPoint start;
+  bool moved;
+  //  One mouse move arrives several times: for the grab, the active mode and the background.
+  //  The last answer stands until the background delivery. An edit ends the paste itself.
+  bool placed = false;
+  db::DPoint placed_at;
+  unsigned int placed_buttons = 0;
+  db::DTrans placement;
+  //  the drag was started with the button down and ends when it is released
+  bool held;
+};
+
+DeferredPaste *
+MoveService::deferred_paste () const
+{
+  auto service = m_dragging ? dynamic_cast<const PlacementMoveService *> (this) : 0;
+  return service ? service->paste.get () : 0;
+}
+
+bool
+MoveService::guarded_paste () const
+{
+  // The transaction is already owned during begin_move, before m_dragging.
+  // An unguarded paste has closed its transaction before this point.
+  auto manager = mp_view->manager ();
+  return deferred_paste () || (mp_transaction && manager && manager->transacting () &&
+                               manager->last_transaction_id () == mp_transaction->id ());
+}
+
+bool
+MoveService::cancel_unprotected_paste ()
+{
+  if (guarded_paste () && ! db::EditGuard::protection_intact (mp_view->manager ())) {
+    mp_view->cancel_edits ();
+    mp_editables->clear_selection ();
+    return true;
+  }
+  return false;
+}
+
+void
+MoveService::start_paste (std::unique_ptr<DeferredPaste> paste, bool transient)
+{
+  auto service = dynamic_cast<PlacementMoveService *> (this);
+  if (! service || m_dragging || paste->bbox ().empty ()) {
+    return;
+  }
+  ui ()->drag_cancel ();
+  mp_editables->clear_previous_selection ();
+  service->start = drag_origin (paste->bbox ());
+  service->moved = false;
+  service->placed = false;
+  service->paste = std::move (paste);
+  set_cursor (lay::Cursor::size_all);
+  begin_drag (transient);
+}
+
+void
+MoveService::read_pointer ()
+{
+  //  the view may have been zoomed or panned below a resting pointer
+  m_mouse_pos = ui ()->mouse_position_um ();
+}
+
+void
+MoveService::show_at_pointer ()
+{
+  if (m_dragging) {
+    mouse_move_event (m_mouse_pos, 0, false);
+  }
+}
+
+bool
+MoveService::finish_paste (const db::DVector *distance, const db::DCplxTrans *transform)
+{
+  auto service = dynamic_cast<PlacementMoveService *> (this);
+  if (service && service->paste) {
+    auto paste = std::move (service->paste);
+    bool apply = service->moved || transform || (distance && *distance != db::DVector ());
+    bool transient = m_dragging_transient;
+    drag_cancel ();
+    bool accepted = apply && paste->commit (distance, transform);
+    if (transient) {
+      mp_editables->clear_selection ();
+    }
+    return accepted;
+  }
+  if (transform && guarded_paste ()) {
+    if (cancel_unprotected_paste ()) {
+      return false;
+    }
+    // Transform the complete selection before finish_edits drops the
+    // rulers and images. End hooks may start their own transaction.
+    auto transaction = std::move (mp_transaction);
+    auto manager = mp_view->manager ();
+    const auto id = transaction->id ();
+    const auto count = mp_editables->selection_size ();
+    drag_cancel ();
+    try {
+      if (! count) {
+        transaction->cancel ();
+      } else {
+        for (auto e = mp_editables->begin (); e != mp_editables->end (); ++e) {
+          e->transform (*transform);
+        }
+      }
+    } catch (...) {
+      transaction->cancel ();
+      mp_view->finish_edits ();
+      mp_editables->clear_selection ();
+      throw;
+    }
+    transaction.reset ();
+    mp_view->finish_edits ();
+    const bool accepted = manager->transaction_id_for_undo () == id;
+    // A second Apply must not move just the remaining part of the paste.
+    if (! accepted || m_dragging_transient || mp_editables->selection_size () != count) {
+      mp_editables->clear_selection ();
+    }
+    return accepted;
+  }
+  return false;
+}
 
 MoveService::MoveService (lay::LayoutViewBase *view)
   : lay::EditorServiceBase (view),
@@ -64,6 +214,8 @@ MoveService::deactivated ()
   if (m_dragging) {
     //  we don't just call drag_cancel() - this way avoids pending selections with the wrong coordinates
     mp_view->edit_cancel ();
+    //  The selections are safe now. A drag that seems to go on would take the next Undo.
+    drag_cancel ();
   }
 }
 
@@ -90,6 +242,13 @@ MoveService::function (const std::string &name, const std::string &value)
 
       db::DVector s;
       tl::from_string (value, s);
+      if (deferred_paste ()) {
+        finish_paste (&s, 0);
+        return;
+      }
+      if (cancel_unprotected_paste ()) {
+        return;
+      }
 
       m_dragging = false;
 
@@ -198,10 +357,29 @@ MoveService::mouse_move_event (const db::DPoint &p, unsigned int buttons, bool p
 {
   bool ret = false;
 
+  auto held = dynamic_cast<PlacementMoveService *> (this);
+  if (m_dragging && held && held->held && (buttons & lay::LeftButton) == 0) {
+    //  the release went elsewhere: like the rubber band, give up the drag
+    mp_view->cancel_edits ();
+  }
+
   if (m_dragging) {
 
     set_cursor (lay::Cursor::size_all);
-    auto pmv = mp_editables->move (p, ac_from_buttons (buttons));
+    std::pair<int, db::DTrans> pmv;
+    if (auto paste = deferred_paste ()) {
+      auto service = static_cast<PlacementMoveService *> (this);
+      service->moved = true;
+      if (! service->placed || service->placed_at != p || service->placed_buttons != buttons) {
+        service->placement = paste->move (service->start, p, ac_from_buttons (buttons), db::DFTrans ());
+        service->placed_at = p;
+        service->placed_buttons = buttons;
+      }
+      service->placed = prio;
+      pmv = std::make_pair (0, service->placement);
+    } else {
+      pmv = mp_editables->move (p, ac_from_buttons (buttons));
+    }
 
     //  display the proposed move transformation
     if (pmv.first >= 0) {
@@ -238,10 +416,14 @@ bool
 MoveService::mouse_click_event (const db::DPoint &p, unsigned int buttons, bool prio)
 {
   if (prio && (buttons & lay::RightButton) != 0 && m_dragging) {
-    if ((buttons & lay::ShiftButton) != 0) {
-      mp_editables->move_transform (p, db::DFTrans (db::DFTrans::m90), ac_from_buttons (buttons));
+    db::DFTrans rotate ((buttons & lay::ShiftButton) ? db::DFTrans::m90 : db::DFTrans::r90);
+    if (auto paste = deferred_paste ()) {
+      auto service = static_cast<PlacementMoveService *> (this);
+      service->moved = true;
+      service->placed = false;
+      paste->move (service->start, p, ac_from_buttons (buttons), rotate);
     } else {
-      mp_editables->move_transform (p, db::DFTrans (db::DFTrans::r90), ac_from_buttons (buttons));
+      mp_editables->move_transform (p, rotate, ac_from_buttons (buttons));
     }
     return true;
   } 
@@ -267,6 +449,10 @@ MoveService::mouse_double_click_event (const db::DPoint &p, unsigned int buttons
     //  stop dragging if required
     if (m_dragging) {
       handle_click (p, buttons, false, 0);
+      if (m_dragging) {
+        //  the move was refused and goes on
+        return true;
+      }
     }
 
     if (is_active ()) {
@@ -284,6 +470,16 @@ MoveService::mouse_double_click_event (const db::DPoint &p, unsigned int buttons
 bool 
 MoveService::mouse_release_event (const db::DPoint &p, unsigned int buttons, bool prio) 
 { 
+  auto service = dynamic_cast<PlacementMoveService *> (this);
+  if (prio && m_dragging && service && service->held) {
+    if (p != m_mouse_pos) {
+      mouse_move_event (p, buttons | lay::LeftButton, prio);
+    }
+    //  a refused move stays on the pointer and the next click places it
+    service->held = false;
+    handle_click (p, buttons, false, 0);
+    return true;
+  }
   if (prio) {
     lay::SelectionService *selector = mp_view->selection_service ();
     if (selector) {
@@ -308,6 +504,11 @@ MoveService::wheel_event (int delta, bool horizontal, const db::DPoint &p, unsig
 bool 
 MoveService::mouse_press_event (const db::DPoint &p, unsigned int buttons, bool prio)
 {
+  auto service = dynamic_cast<PlacementMoveService *> (this);
+  if (prio && m_dragging && service && service->held) {
+    //  another button during the drag
+    return true;
+  }
   if (prio && (buttons & lay::LeftButton) != 0) {
     if (handle_click (p, buttons, false, 0)) {
       return true;
@@ -320,6 +521,59 @@ MoveService::mouse_press_event (const db::DPoint &p, unsigned int buttons, bool 
     }
   }
   return false;
+}
+
+bool
+MoveService::on_selection (const db::DPoint &p)
+{
+  SelectionProbe *probe = 0;
+  for (auto e = mp_editables->begin (); e != mp_editables->end () && ! probe; ++e) {
+    probe = dynamic_cast<SelectionProbe *> (&*e);
+  }
+
+  for (auto e = mp_editables->begin (); e != mp_editables->end (); ++e) {
+    if (! e->has_selection ()) {
+      continue;
+    }
+    bool hit = false;
+    if (! probe || ! probe->probe_selection (*e, p, hit)) {
+      //  rulers and images: the box alone is too coarse for a slanted ruler
+      double l = e->catch_distance ();
+      hit = e->selection_bbox ().enlarged (db::DVector (l, l)).contains (p) &&
+            e->click_proximity (p, lay::Editable::Reset) < std::numeric_limits<double>::max ();
+    }
+    if (hit) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+bool
+MoveService::start_drag (const db::DPoint &p, unsigned int buttons)
+{
+  auto service = dynamic_cast<PlacementMoveService *> (this);
+  if (! service || m_dragging || ! mp_view->is_editable () ||
+      (buttons & (lay::ShiftButton | lay::ControlButton)) != 0) {
+    return false;
+  }
+
+  std::string enabled;
+  bool on = true;
+  if (mp_view->config_get (cfg_sel_drag_move, enabled) && ! enabled.empty ()) {
+    tl::from_string (enabled, on);
+  }
+  if (! on || ! on_selection (p) || ! handle_click (p, buttons, false, 0)) {
+    return false;
+  }
+
+  service->held = true;
+  m_mouse_pos = p;
+  //  the distance can't be typed with the button down
+  show_toolbox (false);
+  set_cursor (lay::Cursor::size_all);
+  return true;
 }
 
 bool
@@ -363,6 +617,12 @@ MoveService::start_move (db::Transaction *transaction, bool transient_selection)
 
   set_cursor (lay::Cursor::size_all);
 
+  return handle_click (drag_origin (bbox), 0, drag_transient, trans_holder.release ());
+}
+
+db::DPoint
+MoveService::drag_origin (const db::DBox &bbox) const
+{
   //  emulate a "begin move" at the current mouse position if inside the box or the closest point
   //  of the box.
 
@@ -374,7 +634,19 @@ MoveService::start_move (db::Transaction *transaction, bool transient_selection)
     pstart.set_y (std::min (pstart.y (), bbox.p2 ().y ()));
   }
 
-  return handle_click (pstart, 0, drag_transient, trans_holder.release ());
+  return pstart;
+}
+
+void
+MoveService::begin_drag (bool transient)
+{
+  ui ()->hover_reset ();
+  mp_editables->clear_transient_selection ();
+  m_dragging = true;
+  m_dragging_transient = transient;
+  show_toolbox (true);
+  ui ()->grab_mouse (this, false);
+  m_shift = db::DPoint ();
 }
 
 void
@@ -397,30 +669,34 @@ MoveService::handle_click (const db::DPoint &p, unsigned int buttons, bool drag_
 
     if (mp_editables->begin_move (p, ac_from_buttons (buttons))) {
 
-      ui ()->hover_reset ();
-        
-      mp_editables->clear_transient_selection ();
-
-      m_dragging = true;
-      m_dragging_transient = drag_transient;
-
-      show_toolbox (true);
-      ui ()->grab_mouse (this, false);
-
-      m_shift = db::DPoint ();
-
+      begin_drag (drag_transient);
       return true;
 
     }
 
   } else {
 
+    if (deferred_paste ()) {
+      finish_paste (0, 0);
+      return true;
+    }
+    if (cancel_unprotected_paste ()) {
+      return true;
+    }
+
+    auto veto = mp_transaction.get () ? lay::Editables::MoveAccepted : mp_editables->veto_move ();
+    if (veto == lay::Editables::MoveHeld) {
+      return true;
+    }
+
     m_dragging = false;
 
     show_toolbox (false);
     ui ()->ungrab_mouse (this);
 
-    mp_editables->end_move (p, ac_from_buttons (buttons), mp_transaction.release ());
+    if (veto == lay::Editables::MoveAccepted) {
+      mp_editables->end_move (p, ac_from_buttons (buttons), mp_transaction.release ());
+    }
 
     if (m_dragging_transient) {
       mp_editables->clear_selection ();
@@ -435,6 +711,14 @@ MoveService::handle_click (const db::DPoint &p, unsigned int buttons, bool drag_
 void
 MoveService::drag_cancel ()
 {
+  if (auto service = dynamic_cast<PlacementMoveService *> (this)) {
+    service->paste.reset ();
+    service->held = false;
+  }
+  if (pending_paste () && mp_view->manager ()->transacting ()) {
+    cancel_transaction ();
+    mp_editables->clear_selection ();
+  }
   m_shift = db::DPoint ();
   if (m_dragging) {
 
@@ -479,7 +763,7 @@ public:
 
   virtual lay::Plugin *create_plugin (db::Manager * /*manager*/, lay::Dispatcher * /*dispatcher*/, lay::LayoutViewBase *view) const
   {
-    return new MoveService (view);
+    return new PlacementMoveService (view);
   }
 
   virtual std::vector<std::string> additional_editor_options_pages (lay::LayoutViewBase *view) const

@@ -1,0 +1,5 @@
+* The netlist of the example, as Xschem writes it from INV_X1.sch of the TR-1um PDK.
+.subckt INV_X1 VDD A Y GND
+MM7 Y A VDD VDD PMOS w=1.02e-05 l=1e-06 m=1
+MM2 Y A GND GND NMOS w=3.4e-06 l=1e-06 m=1
+.ends

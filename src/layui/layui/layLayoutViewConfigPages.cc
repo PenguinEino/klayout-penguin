@@ -558,6 +558,27 @@ LayoutViewConfigPage3b::LayoutViewConfigPage3b (QWidget *parent)
 {
   mp_ui = new Ui::LayoutViewConfigPage3b ();
   mp_ui->setupUi (this);
+#if defined(Q_OS_MACOS)
+  mp_ui->alt_mouse_wheel_mode_cbx->setText (tr ("Pan instead of zooming when scrolling"));
+  auto show_bindings = [this] (bool alternate) {
+    mp_ui->scroll_bindings->setText (alternate
+      ? tr ("Wheel pans vertically. Two fingers pan freely. Shift pans horizontally. Command-scroll and pinch zoom at the pointer.")
+      : tr ("Wheel, two-finger scroll and pinch center the point under the pointer and zoom. Shift-scroll pans vertically, Command-scroll horizontally."));
+  };
+  connect (mp_ui->alt_mouse_wheel_mode_cbx, &QCheckBox::toggled, this, show_bindings);
+  show_bindings (false);
+#else
+  mp_ui->edge_auto_pan->hide ();
+  mp_ui->scroll_bindings->hide ();
+  mp_ui->drag_bindings->hide ();
+  mp_ui->kicad_zoom_speed_frame->hide ();
+#endif
+  connect (mp_ui->restore_navigation, &QPushButton::clicked, this, [this] () {
+    mp_ui->alt_mouse_wheel_mode_cbx->setChecked (false);
+    mp_ui->edge_auto_pan->setChecked (false);
+    mp_ui->kicad_zoom_speed_sb->setValue (0);
+    mp_ui->pan_distance_le->setText (QString::number (15));
+  });
 }
 
 LayoutViewConfigPage3b::~LayoutViewConfigPage3b ()
@@ -569,8 +590,8 @@ LayoutViewConfigPage3b::~LayoutViewConfigPage3b ()
 void 
 LayoutViewConfigPage3b::setup (lay::Dispatcher *root)
 {
-  bool flag = true;
-  double pd = 0.0;
+  int mode = 0;
+  double pd = 0.15;
   int dm = 0;
 
   root->config_get (cfg_paste_display_mode, dm);
@@ -582,15 +603,19 @@ LayoutViewConfigPage3b::setup (lay::Dispatcher *root)
   pd *= 100.0;
   mp_ui->pan_distance_le->setText (tl::to_qstring (tl::to_string (pd)));
 
-  root->config_get (cfg_mouse_wheel_mode, flag);
-  mp_ui->alt_mouse_wheel_mode_cbx->setChecked (flag);
+  root->config_get (cfg_mouse_wheel_mode, mode);
+  mp_ui->alt_mouse_wheel_mode_cbx->setChecked (mode != 0);
+#if defined(Q_OS_MACOS)
+  int speed = 0;
+  mp_ui->edge_auto_pan->setChecked (root->config_get ("edge-auto-pan") == "true");
+  root->config_get ("kicad-zoom-speed", speed);
+  mp_ui->kicad_zoom_speed_sb->setValue (speed >= 1 && speed <= mp_ui->kicad_zoom_speed_sb->maximum () ? speed : 0);
+#endif
 }
 
 void 
 LayoutViewConfigPage3b::commit (lay::Dispatcher *root)
 {
-  root->config_set (cfg_mouse_wheel_mode, mp_ui->alt_mouse_wheel_mode_cbx->isChecked () ? 1 : 0);
-
   double pd = 0.0;
   try {
     tl::from_string_ext (tl::to_string (mp_ui->pan_distance_le->text ()), pd);
@@ -598,7 +623,12 @@ LayoutViewConfigPage3b::commit (lay::Dispatcher *root)
   if (pd <= 0.0) {
     throw tl::Exception (tl::to_string (QObject::tr ("Invalid pan distance: must be larger than 0.0")));
   }
+  root->config_set (cfg_mouse_wheel_mode, mp_ui->alt_mouse_wheel_mode_cbx->isChecked () ? 1 : 0);
   root->config_set (cfg_pan_distance, pd * 0.01);
+#if defined(Q_OS_MACOS)
+  root->config_set ("edge-auto-pan", mp_ui->edge_auto_pan->isChecked ());
+  root->config_set ("kicad-zoom-speed", mp_ui->kicad_zoom_speed_sb->value ());
+#endif
 
   if (mp_ui->paste_dont_change_rb->isChecked ()) {
     root->config_set (cfg_paste_display_mode, 0);

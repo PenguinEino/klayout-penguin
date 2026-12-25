@@ -75,6 +75,9 @@ public:
     options.push_back (std::pair<std::string, std::string> (cfg_apply_text_trans, "true"));
     options.push_back (std::pair<std::string, std::string> (cfg_apply_text_trans_mode, "3"));
     options.push_back (std::pair<std::string, std::string> (cfg_global_trans, "r0"));
+#if defined(Q_OS_MACOS)
+    options.push_back (std::pair<std::string, std::string> (cfg_display_history_limit, "128"));
+#endif
     options.push_back (std::pair<std::string, std::string> (cfg_default_text_size, "0.1"));
     options.push_back (std::pair<std::string, std::string> (cfg_text_point_mode, "false"));
     options.push_back (std::pair<std::string, std::string> (cfg_text_font, "0"));
@@ -91,6 +94,7 @@ public:
     options.push_back (std::pair<std::string, std::string> (cfg_transient_sel_line_style, "-1"));  //  no specific one
     options.push_back (std::pair<std::string, std::string> (cfg_transient_sel_halo, "false"));
     options.push_back (std::pair<std::string, std::string> (cfg_sel_transient_mode, "true"));
+    options.push_back (std::pair<std::string, std::string> (cfg_sel_drag_move, "true"));
     options.push_back (std::pair<std::string, std::string> (cfg_sel_inside_pcells_mode, "false"));
     options.push_back (std::pair<std::string, std::string> (cfg_tracking_cursor_enabled, "true"));
     options.push_back (std::pair<std::string, std::string> (cfg_tracking_cursor_color, cc.to_string (tl::Color ())));
@@ -114,6 +118,10 @@ public:
     options.push_back (std::pair<std::string, std::string> (cfg_initial_hier_depth, "1"));
     options.push_back (std::pair<std::string, std::string> (cfg_clear_ruler_new_cell, "false"));
     options.push_back (std::pair<std::string, std::string> (cfg_mouse_wheel_mode, "0"));
+#if defined(Q_OS_MACOS)
+    options.push_back (std::pair<std::string, std::string> ("edge-auto-pan", "false"));
+    options.push_back (std::pair<std::string, std::string> ("kicad-zoom-speed", "0"));
+#endif
     options.push_back (std::pair<std::string, std::string> (cfg_pan_distance, "0.15"));
     options.push_back (std::pair<std::string, std::string> (cfg_paste_display_mode, "2"));
     options.push_back (std::pair<std::string, std::string> (cfg_guiding_shape_visible, "true"));

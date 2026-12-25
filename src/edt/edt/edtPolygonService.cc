@@ -38,7 +38,7 @@ namespace edt
 
 PolygonService::PolygonService (db::Manager *manager, lay::LayoutViewBase *view)
   : ShapeEditService (manager, view, db::ShapeIterator::Polygons),
-    m_closure_set (false), m_closure ()
+    m_closure_set (false), m_closure (), m_keeps (-1.0), m_axis (-1), m_open (false)
 {
   //  .. nothing yet ..
 }
@@ -64,16 +64,69 @@ PolygonService::do_begin_edit (const db::DPoint &p)
   m_points.clear ();
   m_points.push_back (pp);
   m_points.push_back (pp);
+  m_undo.clear ();
+  m_redo.clear ();
   m_closure_set = false;
+  m_keeps = -1.0;
+  m_axis = -1;
+  m_open = false;
 
   open_editor_hooks ();
+  db::Point at = trans () * pp;
+  m_last = constrain_shape ("polygon-start", pp, db::Box (at, at));
+  m_points.front () = m_points.back () = m_last;
+
+  at = trans () * m_last;
+  if (veto_point ("polygon-start", db::Box (at, at))) {
+    close_editor_hooks (false);
+    reject_click ();
+    return;
+  }
 
   update_marker ();
+}
+
+/**
+ *  @brief The end of the horizontal or vertical edge from the last placed point that is closer to p
+ */
+db::DPoint
+PolygonService::straight (const db::DPoint &p, double apart)
+{
+  const double dx = fabs (p.x () - m_last.x ()), dy = fabs (p.y () - m_last.y ());
+
+  //  Near 45° the edge does not flicker between both
+  if (m_axis < 0 || std::max (dx, dy) <= apart || (m_axis == 0 ? dy - dx : dx - dy) > apart) {
+    m_axis = dx < dy ? 1 : 0;
+  }
+  db::DPoint ends [2] = { db::DPoint (p.x (), m_last.y ()), db::DPoint (m_last.x (), p.y ()) };
+
+  //  Back over the edge before there is no edge. The other direction is left, but not for an unsteady hand.
+  db::DVector before;
+  for (auto q = m_points.end () - 1; q != m_points.begin () && before.length () < 1e-6; ) {
+    before = m_last - *--q;
+  }
+  if (db::sprod (ends [m_axis] - m_last, before) < -1e-9 && fabs (db::vprod (ends [m_axis] - m_last, before)) < 1e-9) {
+    return std::min (dx, dy) <= m_keeps ? m_last : ends [1 - m_axis];
+  }
+  return ends [m_axis];
 }
 
 void 
 PolygonService::set_last_point (const db::DPoint &p)
 {
+  std::vector<db::DPoint> placed = m_points;
+  if (placed.size () >= 2) {
+    placed.end () [-2] = m_last;
+  }
+  placed.back () = snap2 (p);
+  double apart = 0.0;
+  m_keeps = keeps_points (placed, &apart, 2);
+  if (m_keeps >= 0.0) {
+    m_points.swap (placed);
+    m_points.back () = straight (m_points.back (), apart);
+    return;
+  }
+
   m_points.back () = snap2 (p, m_last);
 
   //  for manhattan polygons allow some movement of the projected edge
@@ -103,11 +156,58 @@ PolygonService::do_mouse_move_inactive (const db::DPoint &p)
 void
 PolygonService::do_delete ()
 {
-  if (m_points.size () > 2) {
-    m_points.erase (m_points.end () - 2);
-    m_last = m_points.end()[-2];
-    update_marker ();
+  if (! m_undo.empty ()) {
+    const State previous = m_undo.back ();
+    m_undo.pop_back ();
+    m_redo.push_back (state ());
+    restore (previous);
+  } else {
+    //  Only the start is left. The next step back gives up the drawing.
+    edit_cancel ();
   }
+}
+
+bool
+PolygonService::can_redo_step () const
+{
+  return ! m_redo.empty ();
+}
+
+void
+PolygonService::do_redo ()
+{
+  if (! m_redo.empty ()) {
+    const State next = m_redo.back ();
+    m_redo.pop_back ();
+    m_undo.push_back (state ());
+    restore (next);
+  }
+}
+
+PolygonService::State
+PolygonService::state () const
+{
+  return State { m_points, m_last, m_before_click };
+}
+
+//  The corners come back as they were. The last point stays at the pointer.
+void
+PolygonService::restore (const State &state)
+{
+  m_points = state.points;
+  m_last = state.last;
+  m_before_click = state.before_click;
+  m_axis = -1;
+
+  //  A script knows the fixed points from the clicks only
+  std::vector<db::Point> fixed;
+  for (auto p = m_points.begin (); p + 1 != m_points.end (); ++p) {
+    fixed.push_back (trans () * *p);
+  }
+  fixed.back () = trans () * m_last;
+  constrain_shape ("polygon-fixed", m_last, db::Path (fixed.begin (), fixed.end (), 0));
+
+  do_mouse_move (mouse_pos ());
 }
 
 void
@@ -120,16 +220,133 @@ PolygonService::do_mouse_move (const db::DPoint &p)
     set_last_point (p);
   }
   add_closure ();
+  if (m_points.size () < 2 || editor_hooks ().empty ()) {
+    update_marker ();
+    return;
+  }
+  const std::vector<db::DPoint> raw = m_points;
+  bool adjusted = constrain_last_point ();
   update_marker ();
+  if (adjusted) {
+    m_points = raw;
+    add_closure ();
+  }
+}
+
+bool
+PolygonService::constrain_last_point ()
+{
+  if (m_points.size () < 2 || editor_hooks ().empty ()) {
+    return false;
+  }
+  db::DPoint target = m_points.back ();
+  if (m_points.size () == 2) {
+    db::Box extent (trans () * m_points.front (), trans () * target);
+    m_points.back () = constrain_shape ("polygon-edge", target, extent);
+    return m_points.back () != target;
+  }
+  const char *tool = "polygon";
+  const db::DPoint previous = m_points.end ()[-2];
+  if (m_closure_set) {
+    //  A horizontal or vertical working edge may carry an uncommitted
+    //  closing corner. Never drag an earlier, explicitly clicked vertex.
+    if (target.x () == m_closure.x () && target.y () == previous.y ()) {
+      tool = "polygon-close-x";
+    } else if (target.y () == m_closure.y () && target.x () == previous.x ()) {
+      tool = "polygon-close-y";
+    } else if (m_keeps >= 0.0 && (m_closure.x () == previous.x () || m_closure.y () == previous.y ())) {
+      //  The closing corner ahead on the same edge stays
+      tool = "polygon-constrained";
+    } else {
+      //  Any correction moves the closing corner in its own way
+      tool = "polygon-free";
+    }
+  }
+  db::Polygon polygon = get_polygon (true);
+  if (! m_closure_set) {
+    //  Hull normalization can reverse the click order. Identify the working
+    //  edge for free-angle snaps without constraining the provisional return
+    //  to the first vertex. Use the effective mode including mouse modifiers.
+    tool = "polygon-constrained";
+    if (connect_ac () == lay::AC_Any && polygon.hull ().size () >= 3) {
+      db::Point end = trans () * target;
+      db::Point anchor = trans () * previous;
+      db::Point last = polygon.hull () [polygon.hull ().size () - 1];
+      for (auto p = polygon.begin_hull (); p != polygon.end_hull (); ++p) {
+        if (*p == end) {
+          tool = last == anchor ? "polygon-forward" : "polygon-reverse";
+          break;
+        }
+        last = *p;
+      }
+    }
+  }
+  db::DPoint adjusted = constrain_shape (tool, target, polygon);
+  if (adjusted == target) {
+    return false;
+  }
+  if (m_keeps >= 0.0) {
+    //  The last click stays, so there is only the way along the edge
+    if (adjusted.x () != previous.x () && adjusted.y () != previous.y ()) {
+      return false;
+    }
+    m_points.back () = adjusted;
+    add_closure ();
+    return true;
+  }
+  const db::DVector shift = adjusted - target;
+  //  In an orthogonal drawing the pointer drags the last click along its own
+  //  edge. A correction across the working edge takes it along as well.
+  db::DVector dragged;
+  if (m_points.size () >= 3 && connect_ac () == lay::AC_Ortho) {
+    const db::DPoint &before = m_points.end ()[-3];
+    if (db::coord_traits<double>::equal (previous.x (), target.x ()) && db::coord_traits<double>::equal (previous.y (), before.y ())) {
+      dragged = db::DVector (shift.x (), 0.0);
+    } else if (db::coord_traits<double>::equal (previous.y (), target.y ()) && db::coord_traits<double>::equal (previous.x (), before.x ())) {
+      dragged = db::DVector (0.0, shift.y ());
+    }
+  }
+  m_points.end ()[-2] += dragged;
+  m_points.back () = adjusted;
+  //  The closing corner may change sides or become needless. That is no reason to
+  //  keep the vertex where the script does not allow it: the preview and the click
+  //  check the outline that comes out.
+  add_closure ();
+  return true;
+}
+
+bool
+PolygonService::veto_last_point ()
+{
+  std::vector<db::Point> points;
+  points.reserve (m_points.size ());
+  for (auto p = m_points.begin (); p != m_points.end (); ++p) {
+    points.push_back (trans () * *p);
+  }
+  return veto_point ("polygon", db::Path (points.begin (), points.end (), 0));
 }
 
 bool 
 PolygonService::do_mouse_click (const db::DPoint &p)
 {
   if (m_points.size () >= 1) {
+    const State previous = state ();
+    const std::vector<db::DPoint> &points = previous.points;
+    db::DPoint next = constrain_last_point () || m_keeps >= 0.0 ? m_points.back () : p;
+    if (veto_last_point ()) {
+      m_points = points;
+      add_closure ();
+      finish_shape (false);
+      reject_click ();
+      return false;
+    }
+    m_undo.push_back (previous);
+    m_redo.clear ();
+    m_before_click = m_last;
     m_last = m_points.back ();
+    m_axis = -1;
     m_points.push_back (db::DPoint ());
-    set_last_point (p);
+    set_last_point (next);
   }
   //  do not do a add_closure here - this will not work since we may have two identical points on top.
   return false;
@@ -138,15 +355,33 @@ PolygonService::do_mouse_click (const db::DPoint &p)
 void 
 PolygonService::do_finish_edit (bool accept)
 {
+  const std::vector<db::DPoint> points = m_points;
+  const db::DPoint last = m_last;
   if (accept) {
+    constrain_last_point ();
     //  add a dummy point in this case for the current one
     m_last = m_points.back ();
     m_points.push_back (db::DPoint ());
   }
 
-  deliver_shape (get_polygon (false));
-  commit_recent ();
-  close_editor_hooks (true);
+  //  No edge at another angle, and no corners that nobody has asked for
+  const db::Box at (trans () * m_last, trans () * m_last);
+  const bool refused = m_open && veto_point ("polygon-open", at);
+
+  if (! finish_shape (! refused && deliver_shape (get_polygon (false)))) {
+    //  Undo the input that was rejected: the dummy point added for the Enter
+    //  key or the click before the double click.
+    m_points = points;
+    m_last = last;
+    if (! accept && ! m_undo.empty ()) {
+      //  An orthogonal segment may have moved the point before.
+      m_points = m_undo.back ().points;
+      m_last = m_points.end () [-2] = m_before_click;
+      m_undo.pop_back ();
+    }
+    add_closure ();
+    update_marker ();
+  }
 }
 
 void
@@ -161,8 +396,28 @@ PolygonService::function (const std::string &name, const std::string &value)
 
       if (m_points.size () >= 2) {
 
-        m_last = m_points.back () = m_points.end () [-2] + dim;
+        resume_editing ();
+        const State previous = state ();
+        if (m_keeps >= 0.0) {
+          //  From the placed point, with a corner if both numbers are there
+          m_points.back () = m_last + dim;
+          add_corner (m_points, 0.0);
+          add_closure ();
+        } else {
+          m_points.back () = m_points.end () [-2] + dim;
+        }
+        if (veto_last_point ()) {
+          m_points = previous.points;
+          finish_shape (false);
+          return;
+        }
+        m_undo.push_back (previous);
+        m_redo.clear ();
+        m_before_click = m_last;
+        m_last = m_points.back ();
+        m_axis = -1;
         m_points.push_back (m_last);
+        m_keeps = keeps_points (m_points);
 
         update_marker ();
 
@@ -221,6 +476,7 @@ PolygonService::selection_applies (const lay::ObjectInstPath &sel) const
 void
 PolygonService::add_closure ()
 {
+  m_open = false;
   if (connect_ac () == lay::AC_Any || m_points.size () < 3) {
     m_closure_set = false;
   } else {
@@ -332,6 +588,9 @@ PolygonService::add_closure ()
       }
     }
 
+    const db::DVector back = m_points.back () - m_points.front ();
+    m_open = m_keeps >= 0.0 && ! m_closure_set && fabs (back.x ()) > 1e-6 && fabs (back.y ()) > 1e-6;
+
   }
 }
 
@@ -380,22 +639,25 @@ PolygonService::update_marker ()
 
     }
 
-    db::Edge edge (trans () * pl, trans () * m_points.front ());
-    marker = new lay::Marker (view (), cv_index ());
-    if (std::abs (edge.dy ()) < std::abs (edge.dx ())) {
-      marker->set_frame_pattern (34);
-    } else {
-      marker->set_frame_pattern (39);
+    if (! m_open) {
+      db::Edge edge (trans () * pl, trans () * m_points.front ());
+      marker = new lay::Marker (view (), cv_index ());
+      if (std::abs (edge.dy ()) < std::abs (edge.dx ())) {
+        marker->set_frame_pattern (34);
+      } else {
+        marker->set_frame_pattern (39);
+      }
+      marker->set (edge, db::VCplxTrans (1.0 / layout ().dbu ()) * trans ().inverted ());
+      add_edit_marker (marker);
     }
-    marker->set (edge, db::VCplxTrans (1.0 / layout ().dbu ()) * trans ().inverted ());
-    add_edit_marker (marker);
 
   } else {
     set_edit_marker (0);
   }
 
   if (m_points.size () >= 2) {
-    db::DVector dim = m_points.back () - m_points [m_points.size () - 2];
+    //  What can be entered starts at the placed point
+    db::DVector dim = m_points.back () - (m_keeps >= 0.0 ? m_last : m_points [m_points.size () - 2]);
     view ()->message (std::string ("lx: ") +
                       tl::micron_to_string (dim.x ()) +
                       std::string ("  ly: ") +

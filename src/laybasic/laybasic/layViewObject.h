@@ -994,6 +994,16 @@ public:
     return m_mouse_pos;
   }
 
+  // A cursor warp accompanies a viewport change. Let mouse_event_trans
+  // replay the position once, with the new transform and current modifiers.
+  // Never turn an outstanding click into a drag.
+  void prepare_mouse_warp (const db::DPoint &pt)
+  {
+    if (! m_mouse_pressed_state) {
+      m_mouse_pos = pt;
+    }
+  }
+
   /**
    *  @brief Gets the current mouse position in micrometer units
    */
@@ -1071,6 +1081,17 @@ public:
    *  @brief External entry point for mouse button press event generation
    */
   void send_mouse_press_event (const db::DPoint &pt, unsigned int buttons);
+
+  // Cancel only a click that has not yet been delivered to a tool as a drag.
+  bool cancel_pending_click ()
+  {
+    if (! m_mouse_pressed_state) {
+      return false;
+    }
+    m_mouse_pressed_state = false;
+    m_mouse_buttons = 0;
+    return true;
+  }
 
   /**
    *  @brief External entry point for mouse button double-click event generation

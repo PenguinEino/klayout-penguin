@@ -191,6 +191,19 @@ private:
   EditorHooks (const EditorHooks &);
 };
 
+// Optional script check of a click. Keep the public EditorHooks vtable unchanged.
+bool request_point_veto (const tl::weak_collection<EditorHooks> &hooks, const std::string &tool,
+                         const db::Shape &shape, const db::CplxTrans &view_trans);
+
+// Optional script constraint for a new instance. Keep the public EditorHooks vtable unchanged.
+db::DVector constrain_instance (const tl::weak_collection<EditorHooks> &hooks, const db::Instance &instance,
+                                const db::DPoint &target, const db::DVector &grid, const db::CplxTrans &view_trans);
+
+// Optional script constraint. Keep the public EditorHooks vtable unchanged.
+db::DVector constrain (const tl::weak_collection<EditorHooks> &hooks, const std::string &tool,
+                       const db::DPoint &target, const db::DVector &grid,
+                       const db::Shape &shape, const db::CplxTrans &view_trans);
+
 /**
  *  @brief A helper function to call editor hooks in the right sequence and with error handling
  */

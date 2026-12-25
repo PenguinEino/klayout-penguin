@@ -1150,6 +1150,11 @@ void
 PartialService::deactivated ()
 {
   clear_partial_transient_selection ();
+
+  //  Another tool ends the drag, which also belongs to the move service, or the selection box
+  if (m_moving || mp_box) {
+    view ()->cancel_edits ();
+  }
 }
 
 void  

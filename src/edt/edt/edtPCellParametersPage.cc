@@ -44,6 +44,8 @@
 #include <QScrollArea>
 #include <QToolButton>
 
+#include <algorithm>
+
 namespace
 {
 
@@ -103,6 +105,16 @@ static std::string variant_list_to_string (const tl::Variant &value)
   return res;
 }
 
+static void set_text (QLineEdit *le, const QString &text)
+{
+  //  The cursor and the selection stay if there is nothing to change
+  if (le->text () != text) {
+    le->blockSignals (true);
+    le->setText (text);
+    le->blockSignals (false);
+  }
+}
+
 static void set_value (const db::PCellParameterDeclaration &p, QWidget *widget, const tl::Variant &value)
 {
   if (p.get_choices ().empty ()) {
@@ -113,9 +125,9 @@ static void set_value (const db::PCellParameterDeclaration &p, QWidget *widget, 
       {
         QLineEdit *le = dynamic_cast<QLineEdit *> (widget);
         if (le) {
-          le->blockSignals (true);
-          le->setText (value.cast<int> ().to_qstring ());
-          le->blockSignals (false);
+          //  A PCell can have a fraction as the default of an integer. Don't hide it.
+          bool fraction = value.is_double () && value.to_double () != floor (value.to_double ());
+          set_text (le, (fraction ? value : value.cast<int> ()).to_qstring ());
         }
       }
       break;
@@ -124,9 +136,7 @@ static void set_value (const db::PCellParameterDeclaration &p, QWidget *widget, 
       {
         QLineEdit *le = dynamic_cast<QLineEdit *> (widget);
         if (le) {
-          le->blockSignals (true);
-          le->setText (value.cast<double> ().to_qstring ());
-          le->blockSignals (false);
+          set_text (le, value.cast<double> ().to_qstring ());
         }
       }
       break;
@@ -135,9 +145,7 @@ static void set_value (const db::PCellParameterDeclaration &p, QWidget *widget, 
       {
         QLineEdit *le = dynamic_cast<QLineEdit *> (widget);
         if (le) {
-          le->blockSignals (true);
-          le->setText (value.to_qstring ());
-          le->blockSignals (false);
+          set_text (le, value.to_qstring ());
         }
       }
       break;
@@ -146,9 +154,7 @@ static void set_value (const db::PCellParameterDeclaration &p, QWidget *widget, 
       {
         QLineEdit *le = dynamic_cast<QLineEdit *> (widget);
         if (le) {
-          le->blockSignals (true);
-          le->setText (tl::to_qstring (variant_list_to_string (value)));
-          le->blockSignals (false);
+          set_text (le, tl::to_qstring (variant_list_to_string (value)));
         }
       }
       break;
@@ -213,6 +219,7 @@ PCellParametersPage::PCellParametersPage ()
   : PCellParametersPageBase ()
 {
   m_s2s_parameter_changed_slot.triggered.add (this, &PCellParametersPage::parameter_changed_slot);
+  m_s2s_parameter_typed_slot.triggered.add (this, &PCellParametersPage::parameter_typed_slot);
 }
 
 void
@@ -362,6 +369,7 @@ PCellParametersPage::build_widgets (QFrame *container)
           m_all_widgets.back ().push_back (f);
 
           QObject::connect (le, SIGNAL (editingFinished ()), &m_s2s_parameter_changed_slot, SLOT (trigger ()));
+          QObject::connect (le, SIGNAL (textEdited (const QString &)), &m_s2s_parameter_typed_slot, SLOT (trigger ()));
         }
         break;
 
@@ -397,6 +405,7 @@ PCellParametersPage::build_widgets (QFrame *container)
           m_all_widgets.back ().push_back (le);
 
           QObject::connect (le, SIGNAL (editingFinished ()), &m_s2s_parameter_changed_slot, SLOT (trigger ()));
+          QObject::connect (le, SIGNAL (textEdited (const QString &)), &m_s2s_parameter_typed_slot, SLOT (trigger ()));
         }
         break;
 
@@ -499,29 +508,34 @@ PCellParametersPage::build_widgets (QFrame *container)
   main_grid->setRowStretch (main_row, 1);
 }
 
+std::string
+PCellParametersPage::parameter_name (QObject *widget) const
+{
+  auto w = std::find (m_widgets.begin (), m_widgets.end (), widget);
+  return w != m_widgets.end () ? pcell_decl ()->parameter_declarations () [w - m_widgets.begin ()].get_name () : std::string ();
+}
+
 void
 PCellParametersPage::parameter_changed_slot (QObject *sender)
 {
-  if (! pcell_decl ()) {
-    return;
+  if (pcell_decl ()) {
+    parameter_changed (parameter_name (sender));
   }
+}
 
-  const std::vector<db::PCellParameterDeclaration> &pcp = pcell_decl ()->parameter_declarations ();
-  const db::PCellParameterDeclaration *pd = 0;
-  for (auto w = m_widgets.begin (); w != m_widgets.end (); ++w) {
-    if (*w == sender) {
-      pd = &pcp [w - m_widgets.begin ()];
-      break;
-    }
+void
+PCellParametersPage::parameter_typed_slot (QObject *sender)
+{
+  if (pcell_decl ()) {
+    parameter_typed (parameter_name (sender));
   }
-
-  parameter_changed (pd ? pd->get_name () : std::string ());
 }
 
 void
 PCellParametersPage::commit_values (db::ParameterStates &states)
 {
   bool edit_error = false;
+  std::string fraction;
 
   int r = 0;
   const std::vector<db::PCellParameterDeclaration> &pcp = pcell_decl ()->parameter_declarations ();
@@ -544,13 +558,26 @@ PCellParametersPage::commit_values (db::ParameterStates &states)
 
             try {
 
-              int v = 0;
-              tl::from_string_ext (tl::to_string (le->text ()), v);
+              double d = 0;
+              tl::from_string_ext (tl::to_string (le->text ()), d);
 
-              ps.set_value (tl::Variant (v));
+              tl::Variant v;
+              if (d == floor (d)) {
+                int i = 0;
+                tl::from_string_ext (tl::to_string (le->text ()), i);
+                v = tl::Variant (i);
+              } else if (p->get_default ().is_double () && fabs (p->get_default ().to_double () - d) < 1e-9) {
+                v = p->get_default ();
+              } else {
+                //  don't cut off the fraction silently
+                fraction = fraction_message (*p, tl::to_string (le->text ()));
+                throw tl::Exception (fraction);
+              }
+
+              ps.set_value (v);
               lay::indicate_error (le, (tl::Exception *) 0);
 
-              check_range (tl::Variant (v), p->get_name ());
+              check_range (v, p->get_name ());
 
             } catch (tl::Exception &ex) {
 
@@ -661,7 +688,9 @@ PCellParametersPage::commit_values (db::ParameterStates &states)
 
   }
 
-  if (edit_error) {
+  if (! fraction.empty ()) {
+    throw tl::Exception (fraction);
+  } else if (edit_error) {
     throw tl::Exception (tl::to_string (tr ("There are errors. See the highlighted edit fields for details.")));
   }
 }

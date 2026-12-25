@@ -42,6 +42,7 @@ class Shapes;
 class Layout;
 class Cell;
 template <class Sh, class StableTag> class layer_op;
+template <class Sh> class stable_layer_op;
 template <class Obj, class Trans> struct array;
 template <class Shape> class object_with_properties;
 template <class Coord> class generic_polygon_edge_iterator;
@@ -830,7 +831,7 @@ public:
     if (manager () && manager ()->transacting ()) {
       check_is_editable_for_undo_redo ();
       if (is_editable ()) {
-        db::layer_op<Sh, db::stable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, sh);
+        db::stable_layer_op<Sh>::queue_or_append (manager (), this, true /*insert*/, sh);
       } else {
         db::layer_op<Sh, db::unstable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, sh);
       }
@@ -933,7 +934,7 @@ public:
     if (manager () && manager ()->transacting ()) {
       check_is_editable_for_undo_redo ();
       if (is_editable ()) {
-        db::layer_op<value_type, db::stable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, from, to);
+        db::stable_layer_op<value_type>::queue_or_append (manager (), this, true /*insert*/, from, to);
       } else {
         db::layer_op<value_type, db::unstable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, from, to);
       }
@@ -1045,7 +1046,7 @@ public:
     }
     if (manager () && manager ()->transacting ()) {
       check_is_editable_for_undo_redo ();
-      db::layer_op<typename Tag::object_type, StableTag>::queue_or_append (manager (), this, false /*not insert*/, *pos);
+      db::stable_layer_op<typename Tag::object_type>::queue_or_append (manager (), this, false /*not insert*/, *pos);
     }
     invalidate_state ();  //  HINT: must come before the change is done!
     get_layer<typename Tag::object_type, StableTag> ().erase (pos);
@@ -1109,7 +1110,7 @@ public:
     }
     if (manager () && manager ()->transacting ()) {
       check_is_editable_for_undo_redo ();
-      db::layer_op<typename Tag::object_type, StableTag>::queue_or_append (manager (), this, false /*not insert*/, from, to);
+      db::stable_layer_op<typename Tag::object_type>::queue_or_append (manager (), this, false /*not insert*/, from, to);
     }
     invalidate_state ();  //  HINT: must come before the change is done!
     get_layer<typename Tag::object_type, StableTag> ().erase (from, to);
@@ -1134,12 +1135,18 @@ public:
     if (! is_editable ()) {
       throw tl::Exception (tl::to_string (tr ("Function 'erase' is permitted only in editable mode")));
     }
+    //  Keep all surviving indices stable, just as for individual erases.
     if (manager () && manager ()->transacting ()) {
       check_is_editable_for_undo_redo ();
-      db::layer_op<typename Tag::object_type, StableTag>::queue_or_append (manager (), this, false /*not insert*/, first, last, true /*dummy*/);
+      for (I i = first; i != last; ++i) {
+        db::stable_layer_op<typename Tag::object_type>::queue_or_append (manager (), this, false, **i);
+      }
     }
-    invalidate_state ();  //  HINT: must come before the change is done!
-    get_layer<typename Tag::object_type, StableTag> ().erase_positions (first, last);
+    invalidate_state ();
+    db::layer<typename Tag::object_type, StableTag> &l = get_layer<typename Tag::object_type, StableTag> ();
+    for (I i = first; i != last; ++i) {
+      l.erase (*i);
+    }
   }
 
   /**
@@ -1554,6 +1561,7 @@ public:
 private:
   friend class ShapeIterator;
   friend class FullLayerOp;
+  template <class Sh> friend class stable_layer_op;
 
   tl::vector<LayerBase *> m_layers;
   db::Cell *mp_cell;  //  HINT: contains "dirty" in bit 0 and "editable" in bit 1
@@ -1678,7 +1686,7 @@ private:
       res_wp_type obj_wp (*a * arr.object (), arr.properties_id ());
       if (manager () && manager ()->transacting ()) {
         check_is_editable_for_undo_redo ();
-        db::layer_op<res_wp_type, db::stable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, obj_wp);
+        db::stable_layer_op<res_wp_type>::queue_or_append (manager (), this, true /*insert*/, obj_wp);
       }
       l.insert (obj_wp);
     }
@@ -1693,7 +1701,7 @@ private:
     for (typename Array::iterator a = arr.begin (); ! a.at_end (); ++a) {
       if (manager () && manager ()->transacting ()) {
         check_is_editable_for_undo_redo ();
-        db::layer_op<ResType, db::stable_layer_tag>::queue_or_append (manager (), this, true /*insert*/, *a * arr.object ());
+        db::stable_layer_op<ResType>::queue_or_append (manager (), this, true /*insert*/, *a * arr.object ());
       }
       l.insert (*a * arr.object ());
     }
@@ -1818,12 +1826,82 @@ private:
   void erase (Shapes *shapes);
 };
 
+//  Equal shapes may occupy different slots. Replaying by value cannot
+//  distinguish them, and ordinary insertion may consume an older hole.
+//  Keep the legacy layer_op layout intact for binary clients.
+template <class Sh>
+class stable_layer_op : public LayerOpBase
+{
+  typedef db::layer<Sh, db::stable_layer_tag> layer_type;
+  typedef typename layer_type::box_tree_type::obj_vector_type objects_type;
+
+public:
+  static void queue_or_append (Manager *manager, Shapes *shapes, bool insert, const Sh &sh, bool replace = false)
+  {
+    const objects_type &objects = shapes->get_layer<Sh, db::stable_layer_tag> ().objects ();
+    size_t index = insert && ! replace ? objects.next_free () : objects.iterator_from_pointer (&sh).index ();
+    batch (manager, shapes, insert)->m_entries.emplace_back (index, sh);
+  }
+
+  template <class Iter>
+  static void queue_or_append (Manager *manager, Shapes *shapes, bool insert, Iter from, Iter to)
+  {
+    const objects_type &objects = shapes->get_layer<Sh, db::stable_layer_tag> ().objects ();
+    stable_layer_op *op = batch (manager, shapes, insert);
+    size_t next = objects.next_free ();
+    for (Iter i = from; i != to; ++i) {
+      if (insert) {
+        while (objects.is_used (next)) {
+          ++next;
+        }
+        op->m_entries.emplace_back (next++, *i);
+      } else {
+        op->m_entries.emplace_back (objects.iterator_from_pointer (&*i).index (), *i);
+      }
+    }
+  }
+
+  void undo (Shapes *shapes) override { replay (shapes, ! m_insert); }
+  void redo (Shapes *shapes) override { replay (shapes, m_insert); }
+
+private:
+  bool m_insert;
+  std::vector<std::pair<size_t, Sh> > m_entries;
+
+  explicit stable_layer_op (bool insert) : m_insert (insert) { }
+
+  static stable_layer_op *batch (Manager *manager, Shapes *shapes, bool insert)
+  {
+    stable_layer_op *op = dynamic_cast<stable_layer_op *> (manager->last_queued (shapes));
+    if (! op || op->m_insert != insert) {
+      op = new stable_layer_op (insert);
+      manager->queue (shapes, op);
+    }
+    return op;
+  }
+
+  void replay (Shapes *shapes, bool insert)
+  {
+    shapes->invalidate_state ();
+    layer_type &l = shapes->get_layer<Sh, db::stable_layer_tag> ();
+    for (const auto &entry : m_entries) {
+      if (insert) {
+        l.restore (entry.first, entry.second);
+      } else {
+        typename layer_type::iterator pos (&l.objects (), entry.first);
+        tl_assert (pos.is_valid ());
+        l.erase (pos);
+      }
+    }
+  }
+};
+
 class FullLayerOp
   : public LayerOpBase
 {
 public:
   FullLayerOp (bool insert, LayerBase *layer)
-    : m_insert (insert), mp_layer (layer), m_owns_layer (! insert)
+    : m_insert (insert), mp_layer (layer), mp_replaced (0), m_owns_layer (! insert)
   {
     //  .. nothing yet ..
   }
@@ -1834,6 +1912,8 @@ public:
       delete mp_layer;
       mp_layer = 0;
     }
+    delete mp_replaced;
+    mp_replaced = 0;
   }
 
   virtual void undo (Shapes *shapes)
@@ -1857,6 +1937,9 @@ public:
 private:
   bool m_insert;
   LayerBase *mp_layer;
+  //  The layer that insert() displaced. Later operations refer to it by
+  //  pointer, so it has to come back when this layer is taken out again.
+  LayerBase *mp_replaced;
   bool m_owns_layer;
 
   void insert (Shapes *shapes);

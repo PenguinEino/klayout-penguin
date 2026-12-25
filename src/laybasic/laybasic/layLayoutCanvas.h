@@ -37,9 +37,11 @@
 #include "layLineStyles.h"
 #include "layRedrawThreadCanvas.h"
 #include "layRedrawLayerInfo.h"
+#include "dbPolygon.h"
 #include "tlDeferredExecution.h"
 #include "tlThreads.h"
 
+#include <memory>
 #include <vector>
 #include <map>
 #include <set>
@@ -178,6 +180,42 @@ public:
   tl::PixelBuffer image (unsigned int width, unsigned int height);
   tl::PixelBuffer image_with_options (unsigned int width, unsigned int height, int linewidth, int oversampling, double resolution, double font_resolution, tl::Color background, tl::Color foreground, tl::Color active_color, const db::DBox &target_box);
   tl::BitmapBuffer image_with_options_mono (unsigned int width, unsigned int height, int linewidth, tl::Color background, tl::Color foreground, tl::Color active, const db::DBox &target_box);
+
+  /**
+   *  @brief Stores the layer focus. LayoutViewBase::set_view_ops applies it.
+   *
+   *  @return True, if the state changed
+   */
+  bool set_layer_focus (const std::set<std::pair<int, int> > &layers, unsigned int percent);
+
+  const std::set<std::pair<int, int> > &layer_focus () const
+  {
+    return m_layer_focus;
+  }
+
+  unsigned int layer_focus_percent () const
+  {
+    return m_layer_focus_percent;
+  }
+
+  /**
+   *  @brief Dims everything outside the given area
+   *
+   *  The layout is blended towards "color" by "percent" outside the polygons, which are
+   *  given in micrometer units. View objects such as markers, rulers and rubber bands are
+   *  painted on top and keep their brightness. This is a display state only. It is neither
+   *  part of the configuration nor of the layer properties.
+   *  A percentage of zero removes the effect.
+   */
+  void set_spotlight (const std::vector<db::DPolygon> &lit, tl::Color color, unsigned int percent);
+
+  /**
+   *  @brief Gets the dimming strength outside the spotlight in percent or 0 if there is none
+   */
+  unsigned int spotlight () const
+  {
+    return m_spotlight_percent;
+  }
 
   void update_image ();
 
@@ -458,6 +496,15 @@ private:
   size_t m_image_cache_size;
 
   tl::Mutex m_mutex;
+
+  std::vector<db::DPolygon> m_spotlight;
+  tl::color_t m_spotlight_color;
+  unsigned int m_spotlight_percent;
+  std::unique_ptr<tl::PixelBuffer> m_spotlight_image;
+  std::set<std::pair<int, int> > m_layer_focus;
+  unsigned int m_layer_focus_percent;
+
+  void apply_spotlight (const lay::Viewport &vp, tl::PixelBuffer &image) const;
 
   virtual void key_event (unsigned int key, unsigned int buttons);
   virtual bool shortcut_override_event (unsigned int key, unsigned int buttons);

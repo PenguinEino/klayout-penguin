@@ -22,7 +22,10 @@
 
 
 #include "layEditable.h"
+#include "layMove.h"
+#include "layLayoutViewBase.h"
 #include "dbClipboard.h"
+#include "dbEditGuard.h"
 #include "tlAssert.h"
 
 #include <algorithm>
@@ -52,6 +55,14 @@ Editable::Editable (lay::Editables *editables)
   if (editables) {
     editables->m_editables.push_back (this);
   }
+}
+
+tl::event<const Editable *> &
+Editable::selection_invalidated_event ()
+{
+  // Keep the editable ABI compatible with existing plugins.
+  static thread_local tl::event<const Editable *> event;
+  return event;
 }
 
 void
@@ -102,9 +113,33 @@ Editables::~Editables ()
   cancel_edits ();
 }
 
-void 
+bool
+SelectionPreflight::veto (Editables &editables, Action action, const db::DCplxTrans &tr)
+{
+  if (editables.manager () && ! editables.manager ()->transacting () && db::EditGuard::attached (editables.manager ())) {
+    for (auto e = editables.begin (); e != editables.end (); ++e) {
+      SelectionPreflight *check = dynamic_cast<SelectionPreflight *> (&*e);
+      if (check && check->veto_selection (editables, action, tr)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void
 Editables::del (db::Transaction *transaction)
 {
+  try_del (transaction);
+}
+
+bool
+Editables::try_del (db::Transaction *transaction)
+{
+  if (! transaction && SelectionPreflight::veto (*this, SelectionPreflight::Remove)) {
+    return false;
+  }
+
   std::unique_ptr<db::Transaction> trans_holder (transaction ? transaction : new db::Transaction (manager (), tl::to_string (tr ("Delete"))));
 
   if (has_selection ()) {
@@ -132,6 +167,7 @@ Editables::del (db::Transaction *transaction)
     }
 
   }
+  return true;
 }
 
 void 
@@ -168,6 +204,11 @@ Editables::copy ()
 db::DBox 
 Editables::selection_bbox ()
 {
+  // Selection transforms during a paste use the clipboard's original bounds.
+  auto view = dynamic_cast<LayoutViewBase *> (this);
+  if (view && view->move_service () && view->move_service ()->deferred_paste ()) {
+    return view->move_service ()->deferred_paste ()->bbox ();
+  }
   db::DBox sel_bbox;
   for (iterator e = begin (); e != end (); ++e) {
     sel_bbox += e->selection_bbox ();
@@ -192,6 +233,10 @@ Editables::selection_catch_bbox ()
 void
 Editables::transform (const db::DCplxTrans &t)
 {
+  if (SelectionPreflight::veto (*this, SelectionPreflight::Transform, t)) {
+    return;
+  }
+
   std::unique_ptr<db::Transaction> trans_holder (new db::Transaction (manager (), tl::to_string (tr ("Transform"))));
 
   if (has_selection ()) {
@@ -510,6 +555,16 @@ Editables::begin_move (const db::DPoint &p, lay::angle_constraint_type ac)
   m_move_selection = false;
   m_any_move_operation = false;
 
+  // A paste always moves the entire clipboard, even if the pointer is
+  // over a ruler endpoint or an image handle that could take a partial move.
+  auto view = dynamic_cast<LayoutViewBase *> (this);
+  if (view && view->move_service () && view->move_service ()->guarded_paste ()) {
+    for (iterator e = begin (); e != end (); ++e) {
+      e->begin_move (Editable::Selected, p, ac);
+    }
+    return true;
+  }
+
   //  In a first pass evaluate the point selection proximity value to select
   //  those plugins that are close to the given point. This code is a copy of the code for the single-point selection below.
   std::vector< std::pair <double, iterator> > plugins;
@@ -619,11 +674,25 @@ Editables::move_transform (const db::DPoint &p, db::DFTrans t, lay::angle_constr
   for (iterator e = begin (); e != end (); ++e) {
     e->move_transform (p, t, ac);
   }
+
+  //  Snap once more now that all parts of the selection have the new orientation.
+  for (iterator e = begin (); e != end (); ++e) {
+    e->move (p, ac);
+  }
 }
 
 void
 Editables::end_move (const db::DVector &v, db::Transaction *transaction)
 {
+  if (! transaction && (m_any_move_operation || v != db::DVector ()) &&
+      SelectionPreflight::veto (*this, SelectionPreflight::MoveBy, db::DCplxTrans (v))) {
+    edit_cancel ();
+    if (m_move_selection) {
+      clear_selection ();
+    }
+    return;
+  }
+
   std::unique_ptr<db::Transaction> trans_holder (transaction ? transaction : new db::Transaction (manager (), tl::to_string (tr ("Move"))));
 
   if (m_any_move_operation || v != db::DVector ()) {
@@ -650,6 +719,29 @@ Editables::end_move (const db::DVector &v, db::Transaction *transaction)
     edit_cancel ();
 
   }
+}
+
+Editables::MoveVeto
+Editables::veto_move ()
+{
+  // A cancelled transform can reorder shapes even after undo. Give a guarded
+  // point move a chance to stop before even constructing the transaction.
+  if (m_any_move_operation && manager () && ! manager ()->transacting () && db::EditGuard::attached (manager ())) {
+    for (iterator e = begin (); e != end (); ++e) {
+      MovePreflight *preflight = dynamic_cast<MovePreflight *> (&*e);
+      if (preflight && preflight->veto_move (*this)) {
+        if (preflight->holds_move ()) {
+          return MoveHeld;
+        }
+        edit_cancel ();
+        if (m_move_selection) {
+          clear_selection ();
+        }
+        return MoveCancelled;
+      }
+    }
+  }
+  return MoveAccepted;
 }
 
 void

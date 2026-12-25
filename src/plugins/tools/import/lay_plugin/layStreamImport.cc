@@ -25,6 +25,8 @@
 #include "layStreamImporter.h"
 
 #include "dbStream.h"
+#include "dbEditGuard.h"
+#include "dbManager.h"
 
 #include "tlExceptions.h"
 #include "layPlugin.h"
@@ -121,33 +123,57 @@ public:
         int cv_index = view->active_cellview_index ();
         const lay::CellView &cv = view->cellview (cv_index);
 
-        std::vector <unsigned int> new_layer_ids;
-        importer.read (cv->layout (), cv.cell_index (), new_layer_ids);
-
-        //  create the initial layer properties
-        std::vector <lay::ParsedLayerSource> new_layers;
-        new_layers.reserve (cv->layout ().layers ());
-
-        for (unsigned int i = 0; i < new_layer_ids.size (); ++i) {
-          if (cv->layout ().is_valid_layer (new_layer_ids [i])) {
-            db::LayerProperties lp (cv->layout ().get_properties (new_layer_ids [i]));
-            new_layers.push_back (lay::ParsedLayerSource (lp, cv_index));
+        //  The importer clears the undo history unless a transaction is open. With a guard,
+        //  record the geometry and the layer list together so both can be inspected and undone.
+        db::Manager *manager = view->manager ();
+        bool guarded = db::EditGuard::attached (manager);
+        if (guarded) {
+          if (! manager->is_enabled ()) {
+            throw tl::Exception (tl::to_string (QObject::tr ("Protected edits require undo buffering")));
           }
+          manager->transaction (tl::to_string (QObject::tr ("Import stream data")));
         }
 
-        std::sort (new_layers.begin (), new_layers.end ());
+        try {
 
-        lay::LayerPropertiesList new_props (view->get_properties ());
+          std::vector <unsigned int> new_layer_ids;
+          importer.read (cv->layout (), cv.cell_index (), new_layer_ids);
 
-        //  create the layers and do a basic recoloring ..
-        for (std::vector <lay::ParsedLayerSource>::const_iterator l = new_layers.begin (); l != new_layers.end (); ++l) {
-          lay::LayerProperties p;
-          p.set_source (*l);
-          view->init_layer_properties (p);
-          new_props.push_back (p);
+          //  create the initial layer properties
+          std::vector <lay::ParsedLayerSource> new_layers;
+          new_layers.reserve (cv->layout ().layers ());
+
+          for (unsigned int i = 0; i < new_layer_ids.size (); ++i) {
+            if (cv->layout ().is_valid_layer (new_layer_ids [i])) {
+              db::LayerProperties lp (cv->layout ().get_properties (new_layer_ids [i]));
+              new_layers.push_back (lay::ParsedLayerSource (lp, cv_index));
+            }
+          }
+
+          std::sort (new_layers.begin (), new_layers.end ());
+
+          lay::LayerPropertiesList new_props (view->get_properties ());
+
+          //  create the layers and do a basic recoloring ..
+          for (std::vector <lay::ParsedLayerSource>::const_iterator l = new_layers.begin (); l != new_layers.end (); ++l) {
+            lay::LayerProperties p;
+            p.set_source (*l);
+            view->init_layer_properties (p);
+            new_props.push_back (p);
+          }
+
+          view->set_properties (new_props);
+
+          if (guarded) {
+            manager->commit ();
+          }
+
+        } catch (...) {
+          if (guarded && manager->transacting ()) {
+            manager->cancel ();
+          }
+          throw;
         }
-
-        view->set_properties (new_props);
 
         view->update_content ();
 

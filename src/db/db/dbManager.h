@@ -159,6 +159,12 @@ public:
   void commit ();
 
   /**
+   *  @brief Join two adjacent, committed undo items after independent validation.
+   *  Returns the resulting undo ID, leaving unrelated history untouched.
+   */
+  transaction_id_t join_undo (transaction_id_t previous, transaction_id_t current);
+
+  /**
    *  @brief Cancels a transaction
    *
    *  If called instead of commit, this method will undo all operations of the pending
@@ -298,6 +304,9 @@ private:
   bool m_replay;
   bool m_enabled;
 
+  bool check_history (const std::vector<ident_t> &ids, bool before, bool undo);
+  void replay (bool undo);
+  void apply_operations (operations_t &operations, bool undo);
   void erase_transactions (transactions_t::iterator from, transactions_t::iterator to);
 };
 

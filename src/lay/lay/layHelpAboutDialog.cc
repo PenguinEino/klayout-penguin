@@ -27,6 +27,7 @@
 #include "layInit.h"
 #include "dbInit.h"
 #include "gsiInterpreter.h"
+#include "tlString.h"
 
 #include "ui_HelpAboutDialog.h"
 
@@ -62,13 +63,24 @@ HelpAboutDialog::HelpAboutDialog (QWidget *parent)
 
   s = "<html><body>";
 
-  s += "<h1>";
-  s += escape_xml (std::string (lay::Version::name ()) + " " + lay::Version::version ());
-  s += "</h1>";
+  const std::string original = std::string (lay::Version::name ()) + " " + lay::Version::version ();
+  const std::string home = "https://github.com/PenguinEino/klayout-penguin";
 
+  s += "<h1>KLayout Penguin</h1><p>";
+  s += escape_xml (tl::sprintf (tl::to_string (tr ("A modified version of %s. Not made or endorsed by the KLayout project.")), original));
+  s += "</p><p>";
+  s += escape_xml (tl::to_string (tr ("Report problems here, not to the KLayout project:")));
+  s += " <a href=\"" + home + "/issues\">" + home + "/issues</a></p><p>";
+  s += escape_xml (tl::to_string (tr ("Free software under the GNU General Public License, version 3 or later, without any warranty. Sources, changes and licenses:")));
+  s += " <a href=\"" + home + "\">" + home + "</a></p>";
+
+  //  The notices of the original program, without the contact: that is not the place for this version.
+  s += "<h3>" + escape_xml (original) + "</h3>";
   std::vector<std::string> about_paras = tl::split (lay::Version::about_text (), "\n\n");
   for (std::vector<std::string>::const_iterator p = about_paras.begin (); p != about_paras.end (); ++p) {
-    s += std::string ("<p>") + escape_xml (*p) + "</p>";
+    if (p->find ("contact@klayout.de") == std::string::npos && p->find (home) == std::string::npos) {
+      s += std::string ("<p>") + escape_xml (*p) + "</p>";
+    }
   }
 
   if (! build_options.empty ()) {
@@ -123,11 +135,12 @@ HelpAboutDialog::HelpAboutDialog (QWidget *parent)
 
   s += "</body></html>";
 
-  std::string t = tl::to_string (QObject::tr ("About ")) + lay::Version::name ();
+  std::string t = tl::to_string (QObject::tr ("About ")) + "KLayout Penguin";
 
   setWindowTitle (tl::to_qstring (t));
 
   mp_ui->main->setWordWrap (true);
+  mp_ui->main->setOpenExternalLinks (true);
   mp_ui->main->setText (tl::to_qstring (s));
 }
 

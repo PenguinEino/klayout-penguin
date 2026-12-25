@@ -26,9 +26,11 @@
 #include "layLayoutViewBase.h"
 #include "layDragDropData.h"
 #include "dbLibraryManager.h"
+#include "dbEditGuard.h"
 
 #if defined(HAVE_QT)
 #  include "edtInstPropertiesPage.h"
+#  include "edtEditorOptionsPages.h"
 #  include "layBusy.h"
 #endif
 
@@ -251,6 +253,7 @@ InstService::do_begin_edit (const db::DPoint &p)
 
   open_editor_hooks ();
 
+  constrain_position ();
   update_marker ();
 }
 
@@ -286,10 +289,12 @@ InstService::make_cell (const lay::CellView &cv)
   std::pair<bool, db::cell_index_type> ci (false, db::cell_index_type (0));
   std::pair<bool, db::pcell_id_type> pci (false, db::pcell_id_type (0));
 
+  //  NOTE: a view is configured before its layout has a technology. A library of that technology is not
+  //  found then, and choosing the same cell again is no change. So decide here, with the actual layout.
+  pci = mp_current_layout->pcell_by_name (m_cell_or_pcell_name.c_str ());
+  m_is_pcell = pci.first;
   if (! m_is_pcell) {
     ci = mp_current_layout->cell_by_name (m_cell_or_pcell_name.c_str ());
-  } else {
-    pci = mp_current_layout->pcell_by_name (m_cell_or_pcell_name.c_str ());
   }
 
   if (! ci.first && ! pci.first) {
@@ -377,6 +382,7 @@ InstService::do_mouse_move (const db::DPoint &p)
     }
   }
 
+  constrain_position ();
   update_marker ();
 }
 
@@ -414,7 +420,58 @@ InstService::do_mouse_transform (const db::DPoint &p, db::DFTrans trans)
 bool 
 InstService::do_mouse_click (const db::DPoint &p)
 {
+  if (! settle_parameters (p)) {
+    //  The hooks show the reason. The next input opens them again.
+    close_editor_hooks (false);
+    keep_editing ();
+    reject_click ();
+    return false;
+  }
   do_mouse_move (p);
+  return true;
+}
+
+void
+InstService::do_resume_edit ()
+{
+  if (m_editor_hooks.empty ()) {
+    open_editor_hooks ();
+  }
+}
+
+/**
+ *  @brief Takes over the parameter entry that is still in its field
+ *
+ *  Returns false if the PCell does not take it. The device of the last good entry is not what
+ *  the page says then.
+ */
+bool
+InstService::settle_parameters (const db::DPoint &p)
+{
+#if defined(HAVE_QT)
+  std::string reason;
+  bool good = true;
+  auto pages = editor_options_pages ();
+  for (auto i = pages.begin (); i != pages.end () && good; ++i) {
+    auto page = dynamic_cast<EditorOptionsInstPCellParam *> (*i);
+    if (m_is_pcell && page && page->active ()) {
+      good = page->settle (reason);
+    }
+  }
+
+  if (! good) {
+    view ()->message (reason);
+    db::Shapes tmp (true);
+    db::CplxTrans view_trans = db::CplxTrans (view ()->cellview (m_cv_index)->layout ().dbu ()) * m_trans;
+    db::Text text (reason, db::Trans (view_trans.inverted () * p - db::Point ()));
+    request_point_veto (m_editor_hooks, "instance", tmp.insert (text), view_trans);
+    return false;
+  }
+
+  if (m_needs_update) {
+    config_finalize ();
+  }
+#endif
   return true;
 }
 
@@ -786,6 +843,33 @@ InstService::config_finalize ()
   m_parameters_changed = false;
 
   edt::Service::config_finalize ();
+}
+
+void
+InstService::constrain_position ()
+{
+  if (editor_hooks ().empty () || ! db::EditGuard::attached (manager ())) {
+    return;
+  }
+
+  const lay::CellView &cv = view ()->cellview (m_cv_index);
+  db::CellInstArray inst;
+  if (! cv.is_valid () || ! get_inst (inst)) {
+    return;
+  }
+
+  //  Note: the instance collection is temporary
+  db::Instances instances (cv.cell ());
+  db::Instance i = instances.insert (inst);
+
+  db::CplxTrans view_trans = db::CplxTrans (cv->layout ().dbu ()) * m_trans;
+  db::DVector delta = constrain_instance (editor_hooks (), i, m_disp, edit_grid (), view_trans);
+  if (delta != db::DVector ()) {
+    db::DPoint corrected = snap (m_disp + delta);
+    if (corrected.equal (m_disp + delta)) {
+      m_disp = corrected;
+    }
+  }
 }
 
 void

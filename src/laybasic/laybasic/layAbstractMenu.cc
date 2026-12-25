@@ -1531,7 +1531,18 @@ AbstractMenu::build (QToolBar *t, std::list<AbstractMenuItem> &items)
       build (c->menu (), c->children);
     }
 
-    t->addAction (c->action ()->qaction ());
+    QAction *action = c->action ()->qaction ();
+    t->addAction (action);
+#if defined(Q_OS_MACOS) && QT_VERSION >= 0x060b00 && QT_VERSION < 0x060c00
+    //  Qt 6.11 reconnects the automatic menu detector on every check
+    //  transition. Mode buttons without a menu already have a fixed policy.
+    if (action && action->isCheckable () && ! action->menu ()) {
+      QToolButton *button = qobject_cast<QToolButton *> (t->widgetForAction (action));
+      if (button) {
+        button->setPopupMode (button->popupMode ());
+      }
+    }
+#endif
 
   }
 }

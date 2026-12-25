@@ -375,6 +375,7 @@ private:
 
   //  event listener for changes in the cellview and layout
   void update_required ();
+  void transaction_finished (db::Manager *manager);
 
   //  force a complete update
   void do_full_update_content ();

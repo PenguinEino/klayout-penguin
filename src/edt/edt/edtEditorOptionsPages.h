@@ -180,6 +180,11 @@ public:
   void apply (lay::Dispatcher *root);
   void setup (lay::Dispatcher *root);
 
+  /**
+   *  @brief Applies a waiting entry. Returns false and the reason if one is refused.
+   */
+  bool settle (std::string &reason);
+
 private slots:
   void update_pcell_parameters ();
 
@@ -192,6 +197,7 @@ private:
   QLabel *mp_placeholder_label;
   int m_cv_index;
   std::string m_lib_name, m_cell_name;
+  std::string m_param;  //  the configuration which the page shows
 
   void update_pcell_parameters (const std::vector <tl::Variant> &parameters);
   virtual void technology_changed (const std::string &);

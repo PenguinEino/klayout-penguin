@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Compile the changed native libraries into build-release, beside links to those of the stock KLayout:
+#     penguin/nix/compile STOCK [RPATH]
+# It runs in the build environment of that KLayout package, from penguin/build and from package.nix.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+base=$1
+prefix=$PWD/bin-penguin
+targets="db laybasic layui edt lay"
+SECONDS=0
+if [[ $(uname) == Darwin ]]; then so=dylib; else so=so; fi
+
+mkdir -p build-release/db_plugins
+for lib in "$base"/lib/libklayout_*."$so"*; do
+  case "$lib" in *laybasic.*|*klayout_db.*|*klayout_layui.*|*klayout_lay.*|*klayout_edt.*) continue;; esac
+  ln -sf "$lib" build-release/
+done
+ln -sf "$base"/lib/db_plugins/*."$so"* build-release/db_plugins/
+# Older local builds linked the application library from the Nix store.
+for lib in build-release/libklayout_{layui,lay,edt}.*dylib; do
+  if [[ -L $lib && $(readlink "$lib") == /nix/store/* ]]; then unlink "$lib"; fi
+done
+
+# Optional: a directory holding ccache, for fresh checkouts such as CI.
+if [[ -n ${PENGUIN_CCACHE:-} ]]; then export PATH="$PENGUIN_CCACHE:$PATH" QMAKE_CCACHE=1; fi
+if [[ $so == dylib ]]; then export LDFLAGS="-headerpad_max_install_names"; fi
+export CXXFLAGS="-O1 -g0"
+if [[ $(uname -m) == arm64 ]]; then export CXXFLAGS="$CXXFLAGS -include arm_acle.h"; fi
+for dep in $buildInputs; do
+  if [[ $dep == *-libgit2-*-dev ]]; then
+    export MAC_LIBGIT2_INC="$dep/include" MAC_LIBGIT2_LIB="$dep/lib"
+  fi
+done
+PENGUIN_QMAKE=$(command -v qmake)
+export PENGUIN_QMAKE PENGUIN_TARGETS=$targets
+bash ./build.sh -qmake "$PWD/penguin/qmake" -prefix "$prefix" -rpath "${2:-$prefix}" -with-qtbinding \
+  -python "$(command -v python3)" -ruby "$(command -v ruby)" -expert -verbose -dry-run
+echo "PHASE configured after $SECONDS s"
+# qmake may skip nested macOS-only includes during dependency scanning.
+echo "layLayoutCanvas.o: ../../../src/laybasic/laybasic/layTrackpadNavigation.h ../../../src/laybasic/laybasic/layKiCadViewControls.h" >> build-release/laybasic/laybasic/Makefile
+for target in $targets; do
+  make -s -C "build-release/$target/$target" -j"${JOBS:-8}"
+  echo "PHASE $target after $SECONDS s"
+done

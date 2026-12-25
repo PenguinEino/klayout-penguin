@@ -49,14 +49,16 @@ protected:
   virtual void apply_values (const db::ParameterStates &states);
 
 private:
+  std::string parameter_name (QObject *widget) const;
   void parameter_changed_slot (QObject *sender);
+  void parameter_typed_slot (QObject *sender);
 
 private:
   std::vector<QGroupBox *> mp_groups;
   std::vector<QWidget *> m_widgets;
   std::vector<QLabel *> m_icon_widgets;
   std::vector<std::vector<QWidget *> > m_all_widgets;
-  SignalToEventAddSender m_s2s_parameter_changed_slot;
+  SignalToEventAddSender m_s2s_parameter_changed_slot, m_s2s_parameter_typed_slot;
 };
 
 }

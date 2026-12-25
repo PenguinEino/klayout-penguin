@@ -1,140 +1,84 @@
-# klayout
+# KLayout Penguin
 
-This repository will hold the main sources for the KLayout project.
+English | [日本語](README.ja.md)
 
-Plugins can be included into the "plugins" directory from external sources.
+> [!NOTE]
+> OpenSUSI TR-1um is the only supported PDK for now.
+>
+> いま対応している PDK は OpenSUSI の TR-1um だけです。
 
-For more details see http://www.klayout.org.
+An unofficial fork of KLayout 0.30.13 for IC layout; not an official KLayout release. It supports rule-checked drawing, device placement from Xschem schematics, and official PDK DRC / LVS runs.
 
+![Device placement from a schematic, DRC while drawing, snapping and vias, and DRC / LVS results](penguin/docs/images/readme/hero.gif)
 
-## Building requirements
+Article (in Japanese): [KLayoutの不満点を全部なくしてみた](https://qiita.com/Penguin-Buritin/items/6cd4a4203050ac6507d6)
 
-Building on Linux:
+## Features
 
-* Qt 4.7 or later (4.6 with some restrictions), Qt 5 or Qt 6
-* gcc 4.6 or later or clang 3.8 or later
+### Stop at minimum spacing
+Drawing is blocked where it would violate a rule.
 
-Building on Windows with MSYS2:
+![A path stopping at minimum spacing before another wire](penguin/docs/images/readme/stop.gif)
 
-* MSYS2 with gcc, Qt4, 5 or 6, zlib, ruby and python packages installed
+### Snap to minimum spacing and alignment
+![Shapes moved roughly snapping to minimum spacing or aligning with nearby shapes](penguin/docs/images/readme/snap.gif)
 
-Building on Windows with MSVC 2017:
+### Bend at 45° along design rules
+![A path bending at 45° along the rule-defined corner](penguin/docs/images/readme/corner.gif)
 
-* MSVC 2017
-* Build requisites from klayout-kit
+### Place a via with V and move up a layer
+![Pressing V while drawing to place a via and move up to the upper layer](penguin/docs/images/readme/via.gif)
 
-For more build instructions see http://www.klayout.de/build.html.
+### Mark violations with a red box
+Edits like moving and deleting are not blocked; click "…" to see the violation.
 
-## Build options
+![A red box appearing after moving too close, and clicking "…" to view the violation](penguin/docs/images/readme/mark.gif)
 
-* <b>Ruby</b>: with this option, Ruby scripts can be executed and developped within KLayout. Ruby support is detected automatically by the build script.
-* <b>Python</b>: with this option, Python scripts can be executed and developped within KLayout. Python support is detected automatically by the build script.
-* <b>Qt binding</b>: with this option, Qt objects are made available to Ruby and Python scripts. Qt bindings are enabled by default. Qt binding offers an option to create custom user interfaces from scripts and to interact with KLayout's main GUI. On the other hand, they provide a considerable overhead when building and running the application.
-* <b>64 bit coordinate support</b>: with this option, the coordinate type used internally is extended to 64bit as compared to 32bit in the standard version. This will duplicate memory requirements for coordinate lists, but allow a larger design space. 64bit coordinate support is experimental and disabled by default.
+### Place devices from a schematic
+![Opening a schematic and placing devices in order with flight lines to their targets](penguin/docs/images/readme/place.gif)
 
-## Building instructions (Linux)
+### Share diffusion between adjacent MOS devices
+![Overlapping adjacent MOS devices to share diffusion](penguin/docs/images/readme/share.gif)
 
-### Plain building for Qt4, Qt5 and Qt6 (one Qt version installed)
+### Apply schematic changes with Update
+![Changing the schematic, clicking Update, and picking differences from the list to apply](penguin/docs/images/readme/update.gif)
 
-    ./build.sh
+### Run official DRC / LVS
+![Clicking DRC and LVS on the toolbar and jumping to a violation from the results list](penguin/docs/images/readme/check.gif)
 
-### Building without Qt binding
+## Install
 
-    ./build.sh -without-qtbinding
+1. First time only: install Nix following the install section of [PenguinEino/eda](https://github.com/PenguinEino/eda). Skipping the cache settings starts a KLayout build, which takes a long time.
+2. Run:
 
-### Debug build
-
-    ./build.sh -debug
-
-### Building with a particular Ruby version
-
-    ./build.sh -ruby <path-to-ruby>
-
-(path-to-ruby is the full path of the particular ruby interpreter)
-
-### Building with a particular Python version
-
-    ./build.sh -python <path-to-python>
-
-(path-to-python is the full path of the particular python interpreter)
-
-### Building with a particular Qt version
-
-    ./build.sh -qmake <path-to-qmake>
-
-(path-to-qmake is the full path of the particular qmake installation)
-
-### Building with 64bit coordinate support (experimental)
-
-    ./build.sh -with-64bit-coord
-
-### Pass make options
-
-    ./build.sh -j4
-
-(for running 4 jobs in parallel)
-
-### More options
-
-For more options use
-
-    ./build.sh -h
-
-## Running the Test Suite (Linux)
-
-Go to the build directory (i.e. "bin-release") and enter
-
-    export TESTTMP=testtmp    # path to a directory that will hold temporary data (will be created)
-    export TESTSRC=..         # path to the source directory
-    ./ut_runner
-
-For more options use
-
-    ./ut_runner -h
-
-## Build instructions (Windows, MSYS2)
-
-From the MSYS2 MinGW bash (32 bit or 64 bit) use the same commands as for Linux to build the
-binaries.
-
-## Build instructions (Windows, MSVC 2017)
-
-The combination supported and tested was Qt 5.11/MSVC 2017 64bit.
-It's sufficient to install the build tools from MSVC's community edition.
-
-A build script similar to build.sh is provided for Windows
-(build.bat).
-
-For details about this build script use
-
-```
-build.bat -h
+```sh
+nix run github:PenguinEino/eda#klayout-penguin
 ```
 
-For MSVC builds a number of third party libraries are required:
+- To also use Xschem and other tools, enter `nix develop github:PenguinEino/eda` and run `klayout-penguin`.
+- For example schematics, run `klayout-penguin-examples <new-dir>` inside that shell.
+- On first launch, a guided tour lets you try the added features. Reopen it later from Assist ▾ → Open feature tour.
 
- * Ruby
- * Python
- * zlib
- * expat
- * curl
- * pthread-win
+## Support
 
-The "klayout-bits4msvc2017" project (https://github.com/klayoutmatthias/klayout_bits4msvc2017) targets towards providing a binary distribution for this purpose.
-See the release notes there for download links. Download the .zip archive from there and unpack it to some folder, e.g. "c:\klayout-bits".
+- PDK: OpenSUSI TR-1um only for now.
+- OS: macOS 14 or later (Apple Silicon), Linux (x86_64). Windows, Intel Macs, and ARM Linux are not supported.
 
-The build script needs the path to this package. "qmake" and (for obtaining the build version) "git" should be in the path. If qmake is not in the path, you can use "build.bat -qmake ..." to specify qmake's path.
+## Status
 
-Here is an example for the build.bat call:
+In development; most tests use synthetic mouse input. Report bugs in this repository's Issues, not to the KLayout authors.
 
-```
-build.bat -bits c:\klayout-bits
-```
+## Build
 
-The 3rd party bits kit can also be used to build the Python
-standalone package on setuptools. Specify the full path to the 3rd party package up to the compiler and architecture. On 64bit with the bits package installed in "c:\klayout-bits" the build call is this:
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-```
-set KLAYOUT_BITS=c:\klayout-bits\msvc2017\x64
-python setup.py build
-```
+## Authors
+
+- [PenguinEino](https://github.com/PenguinEino)
+- [teacat1005](https://github.com/teacat1005)
+
+## License and upstream
+
+Licensed under GPL-3.0-or-later ([LICENSE](LICENSE)), with no warranty. The PDK is Apache-2.0. See also [THIRD_PARTY.md](THIRD_PARTY.md).
+
+This is an unofficial fork of KLayout 0.30.13 and is not an official [KLayout](https://www.klayout.org) release.

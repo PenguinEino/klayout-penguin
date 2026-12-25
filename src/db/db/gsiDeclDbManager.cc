@@ -23,9 +23,100 @@
 
 #include "gsiDecl.h"
 #include "dbManager.h"
+#include "dbEditGuard.h"
+#include "dbLayout.h"
 
 namespace gsi
 {
+
+class EditorCheck : public db::EditGuard
+{
+public:
+  EditorCheck () { }
+  void watch (db::Layout &layout)
+  {
+    if (! layout.manager () || ! layout.manager ()->is_enabled ()) {
+      throw tl::Exception ("Enable undo before using protected editing");
+    }
+    manager (layout.manager ());
+  }
+  void detach () { manager (0); }
+  void capture (const db::Layout &layout) { capture_layout (layout); }
+  const db::Layout *before_layout () const { return snapshot (); }
+  void before_edit () override
+  {
+    if (f_prepare.can_issue ()) {
+      f_prepare.issue<EditorCheck> (&EditorCheck::prepare_default);
+    }
+  }
+  void prepare_default () { }
+  gsi::Callback f_prepare;
+  bool history_default (bool, bool) { return false; }
+  bool history (bool before, bool undo) override
+  {
+    return ! f_history.can_issue () || f_history.issue<EditorCheck, bool, bool, bool> (&EditorCheck::history_default, before, undo);
+  }
+  gsi::Callback f_history;
+  void rolled_back () override
+  {
+    if (f_rollback.can_issue ()) {
+      f_rollback.issue<EditorCheck> (&EditorCheck::rollback_default);
+    }
+  }
+  void rollback_default () { }
+  gsi::Callback f_rollback;
+  bool fallback (const std::string &) { return false; }
+  bool validate (const std::string &description) override
+  {
+    return f_validate.can_issue () && f_validate.issue<EditorCheck, bool, const std::string &> (&EditorCheck::fallback, description);
+  }
+  gsi::Callback f_validate;
+  bool final_default (const std::string &, bool) { return true; }
+  bool validate_final (const std::string &description, bool changed) override
+  {
+    return ! f_final.can_issue () || f_final.issue<EditorCheck, bool, const std::string &, bool> (&EditorCheck::final_default, description, changed);
+  }
+  gsi::Callback f_final;
+private:
+  EditorCheck (const EditorCheck &) = delete;
+  EditorCheck &operator= (const EditorCheck &) = delete;
+};
+
+Class<EditorCheck> decl_EditorCheck ("db", "EditorCheck",
+  gsi::method ("watch", &EditorCheck::watch, gsi::arg ("layout"),
+    "@brief Checks nonempty transactions on the layout's shared editor manager.\n"
+    "Install on the UI thread and detach on the same thread."
+  ) +
+  gsi::method ("capture_layout", &EditorCheck::capture, gsi::arg ("layout"),
+    "@brief Request one detached layout snapshot during before_edit or before history replay."
+  ) +
+  gsi::method ("before_layout", &EditorCheck::before_layout,
+    "@brief Borrow the read-only snapshot shared by checks on this layout.\n"
+    "The snapshot expires when the transaction finishes. Detaching invalidates the check."
+  ) +
+  gsi::method ("detach", &EditorCheck::detach, "@brief Stops checking edits.") +
+  gsi::callback ("before_edit", &EditorCheck::prepare_default, &EditorCheck::f_prepare,
+    "@brief Called before starting an edit to refresh the comparison snapshot."
+  ) +
+  gsi::callback ("history", &EditorCheck::history_default, &EditorCheck::f_history, gsi::arg ("before"), gsi::arg ("undo"),
+    "@brief Optional read-only check before and after Undo or Redo. Return false to veto the step. "
+    "Do not modify layouts, manage guards, process events or reenter the manager."
+  ) +
+  gsi::callback ("rolled_back", &EditorCheck::rollback_default, &EditorCheck::f_rollback,
+    "@brief Called after the manager has undone a rejected transaction."
+  ) +
+  gsi::callback ("validate_final", &EditorCheck::final_default, &EditorCheck::f_final, gsi::arg ("description"), gsi::arg ("changed"),
+    "@brief Read-only final check after all validators have accepted.\n"
+    "Changed indicates operations appended after this check's validate returned. "
+    "Return false to roll back. Any additional edit in this phase rejects the transaction."
+  ) +
+  gsi::callback ("validate", &EditorCheck::fallback, &EditorCheck::f_validate, gsi::arg ("description"),
+    "@brief Return false to roll back the pending transaction.\n"
+    "Derived geometry such as a refill can be appended to the watched layout in the pending transaction. "
+    "Validate the result before returning. Do not start or finish transactions, change other layouts, "
+    "manage guards or process UI events from this callback."
+  ), "@brief Optional editor transaction validator."
+);
 
 static bool has_undo(const db::Manager *manager)
 {

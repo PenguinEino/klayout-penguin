@@ -81,6 +81,10 @@ public:
    */
   virtual ~Editable ();
 
+  // Notify borrowers before erasing selection nodes, including during a
+  // guard's rollback callback. Observers must not mutate the selection.
+  static tl::event<const Editable *> &selection_invalidated_event ();
+
   /**
    *  @brief "delete" operation
    */
@@ -494,6 +498,9 @@ public:
    */
   void del (db::Transaction *transaction = 0);
 
+  // False if a preflight vetoed deletion and the selection must be kept.
+  bool try_del (db::Transaction *transaction = 0);
+
   /**
    *  @brief "cut" operation
    */
@@ -611,6 +618,16 @@ public:
    *  @brief Transform during a move operation
    */
   void move_transform (const db::DPoint &p, db::DFTrans tr, lay::angle_constraint_type ac);
+
+  enum MoveVeto { MoveAccepted, MoveCancelled, MoveHeld };
+
+  /**
+   *  @brief Ask a guard for its verdict on the current position of a move without a transaction
+   *
+   *  Call this before "end_move". "MoveCancelled" means the move has ended without a change.
+   *  "MoveHeld" means nothing happened and the move goes on.
+   */
+  MoveVeto veto_move ();
 
   /**
    *  @brief End "move" operation
