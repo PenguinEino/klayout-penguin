@@ -20,7 +20,10 @@ ZIP 全体を展開し、`KLayout Penguin` フォルダーの **KLayout Penguin.
 
    ```sh
    PENGUIN_REVISION=package bash klayout-penguin/penguin/package/windows/build.sh build
+   bash klayout-penguin/penguin/package/windows/pymod.sh build
    ```
+
+   本体の DLL をキャッシュから復元したときも、2 行目は実行する。起動時の `import pya` に必要な `tlcore`、`dbcore`、`pyacore` と Python ファイルが `build/pymod` にそろう。
 
 3. PowerShell で新しいフォルダーに梱包する。
 

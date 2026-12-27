@@ -203,6 +203,16 @@ jobs:
           path: build
           key: ${{ steps.inputs.outputs.key }}
 
+      # Keep the native cache reusable. Build the Python modules from the same
+      # DLLs on cache hits and cold builds, outside the checkout path.
+      - name: Build embedded Python modules
+        run: |
+          PATH=/ucrt64/bin:/usr/bin
+          mkdir -p /d/penguin/build
+          cp build/klayout_*.dll /d/penguin/build/
+          /d/penguin/source/penguin/package/windows/pymod.sh /d/penguin/build 2>&1 | tee /d/penguin/build/pymod.log
+          cp -R /d/penguin/build/pymod build/
+
       - name: Pack
         shell: pwsh
         env:

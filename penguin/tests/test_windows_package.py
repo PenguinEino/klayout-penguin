@@ -29,6 +29,42 @@ class WindowsPackage(unittest.TestCase):
         source.write_text(imports)
         self.package.put(source, Path(name))
 
+    def test_python_bindings(self):
+        root = self.package.build / "pymod"
+        wrappers = ("pya/__init__.py", "klayout/__init__.py", "klayout/pya/__init__.py", "klayout/tl/__init__.py",
+                    "klayout/db/__init__.py", "klayout/db/pcell_declaration_helper.py")
+        for name in wrappers:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(name)
+        for name in ("tlcore", "dbcore", "pyacore"):
+            (root / "klayout" / (name + ".pyd")).write_text("runtime.dll")
+        (root / "pya/Makefile").touch()
+        (self.package.msys / "ucrt64/bin/runtime.dll").write_text("kernel32.dll")
+        pack.python_bindings(self.package)
+        self.package.libraries()
+        out = self.package.top / "pymod"
+        for name in wrappers:
+            self.assertEqual((out / name).read_text(), name)
+        self.assertFalse((out / "pya/Makefile").exists())
+        for name in ("tlcore", "dbcore", "pyacore"):
+            self.assertEqual(self.package.programs[Path(f"pymod/klayout/{name}.pyd")], (None, None))
+        self.assertTrue((self.package.top / "runtime.dll").is_file())
+        for name in ("pya/__init__.py", "klayout/db/pcell_declaration_helper.py", "klayout/pyacore.pyd"):
+            source = root / name
+            source.unlink()
+            with self.assertRaisesRegex(SystemExit, name):
+                pack.python_bindings(self.package)
+            source.touch()
+
+    def test_ruby_syntax_suggest(self):
+        ruby = self.package.msys / "ucrt64/lib/ruby/3.4.0"
+        (ruby / "syntax_suggest").mkdir(parents=True)
+        (ruby / "syntax_suggest.rb").touch()
+        (ruby / "syntax_suggest/core_ext.rb").touch()
+        self.package.tree(ruby, Path("ruby"), pack.RUBY_WITHOUT)
+        self.assertTrue((self.package.top / "ruby/syntax_suggest.rb").is_file())
+        self.assertTrue((self.package.top / "ruby/syntax_suggest/core_ext.rb").is_file())
+
     def test_python_build_paths(self):
         python = self.package.msys / "ucrt64/lib/python3.14"
         python.mkdir(parents=True)

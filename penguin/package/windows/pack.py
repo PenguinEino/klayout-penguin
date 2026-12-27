@@ -40,7 +40,11 @@ PYTHON_WITHOUT = ("config-*", "ensurepip", "idlelib", "site-packages/*", "tkinte
                   "__pycache__", "**/__pycache__", "curses", "_pyrepl", "pydoc_data", "venv", "EXTERNALLY-MANAGED",
                   *(f"lib-dynload/{name}.*" for name in ("_tkinter", "_curses", "_curses_panel", "_dbm", "_gdbm",
                     "readline", "_test*", "_xx*", "xx*", "_ctypes_test")))
-RUBY_WITHOUT = ("bundler*", "irb*", "rdoc*", "mkmf.rb", "syntax_suggest*")
+RUBY_WITHOUT = ("bundler*", "irb*", "rdoc*", "mkmf.rb")
+# PythonInterpreter prepends pymod beside klayout_pya.dll and imports pya at startup.
+PYMOD = ("pymod/pya/__init__.py", "pymod/klayout/__init__.py", "pymod/klayout/db/pcell_declaration_helper.py",
+         *(f"pymod/klayout/{module}/__init__.py" for module in ("tl", "db", "pya")),
+         *(f"pymod/klayout/{module}core.pyd" for module in ("tl", "db", "pya")))
 # Where MSYS2 names no license, or that of a whole project instead of the DLL here, or leaves out the text.
 # A text from the source of the same version has its SHA-256, so that a new version in packages.lock stops here.
 LICENSES = {
@@ -151,6 +155,14 @@ class Package:
             raise SystemExit("Unresolved DLL imports:\n" + "\n".join(sorted(missing)))
 
 
+def python_bindings(package):
+    for name in PYMOD:
+        source = package.build / name
+        if not source.is_file():
+            raise SystemExit(f"Missing KLayout Python binding {name}")
+        package.put(source, Path(name))
+
+
 def assemble(package):
     build, ucrt = package.build, package.msys / "ucrt64"
     package.put(build / "klayout.exe", Path(NAME + ".exe"))
@@ -162,6 +174,7 @@ def assemble(package):
             raise SystemExit(f"No {pattern} in {build}")
         for path in found:
             package.put(path, path.relative_to(build))
+    python_bindings(package)
     for name in QT_PLUGINS:
         package.put(ucrt / "share/qt6/plugins" / name, Path("plugins", name))
     (package.top / "qt.conf").write_text("[Paths]\nPrefix = .\nPlugins = plugins\n", encoding="utf-8")
@@ -268,7 +281,7 @@ def licenses(package, share):
         raise SystemExit("Review the licenses of Cap'n Proto and KJ before packaging LStream")
     (share / "LICENSES/CapnProto-KJ.txt").write_bytes(notice)
     lines = ["| 部品 | ライセンス | ファイル |", "| --- | --- | --- |",
-             f"| KLayout Penguin | GPL-3.0-or-later | {len(ours)} 個（`{NAME}.exe`、`klayout_*.dll`、`db_plugins`、`lay_plugins`） |",
+             f"| KLayout Penguin | GPL-3.0-or-later | {len(ours)} 個（`{NAME}.exe`、`klayout_*.dll`、`db_plugins`、`lay_plugins`、`pymod`） |",
              "| Cap'n Proto と KJ | [MIT](LICENSES/CapnProto-KJ.txt) | `db_plugins` の LStream に静的リンク |"]
     for name, version, license, paths in sorted(table):
         shown = "、".join(f"`{p.as_posix()}`" for p in sorted(paths)) if len(paths) <= 4 else \
@@ -346,7 +359,7 @@ def archive(top, target):
 def build_id(build):
     """Identify a trial without embedding the revision of a local checkout."""
     state = hashlib.sha256()
-    for root, patterns in ((build, ("klayout.exe", "klayout_*.dll", "db_plugins/*.dll", "lay_plugins/*.dll")),
+    for root, patterns in ((build, ("klayout.exe", "klayout_*.dll", "db_plugins/*.dll", "lay_plugins/*.dll", *PYMOD)),
                            (collect.ROOT, (*collect.OWN, "penguin/nix/flake.lock", "penguin/package/windows/packages.lock"))):
         for pattern in patterns:
             for path in sorted(p for p in root.glob(pattern) if p.is_file()):
