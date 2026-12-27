@@ -156,6 +156,13 @@ class ClickWindowTest(unittest.TestCase):
         self.assertEqual(local, [])
         return full
 
+    def test_process_can_require_the_whole_layout(self):
+        self.pair()
+        self.attach()
+        self.assertEqual([v.rule for v in self.bridge()], ["SHORT"])
+        with patch.object(self.ed.base.process, "click_context", return_value=None):
+            self.assertEqual([v.rule for v in self.only_whole()], ["SHORT"])
+
     def test_joined_far_away(self):
         """The same two wires are one shorted net already, through a path around."""
         self.pair()

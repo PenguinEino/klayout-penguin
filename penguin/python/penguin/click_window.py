@@ -12,48 +12,22 @@ conductor. Rules that follow wires out of the surroundings are left out.
 from . import stock_candidate
 from .physical import Anchor, Physical, _near
 from .tech import pya
-from .tr1um import TR1UM
 
 LIMIT = 2000  # Polygons. A larger neighborhood costs as much as the layout.
-_LAYERS = frozenset(("M1", "V1", "M2", "CO", "GC", "AN", "AP", "WN", "AR", "AC", "GR", "ESD"))
 
 
-def _whole_layout(ed, layer):
+def _whole_layout(ed):
     """The violation may depend on more than the surroundings."""
     base = ed.base
     return (ed.stale or ed.internal or ed.parent or ed.view.is_transacting()
-            or ed.top.layout().dbu != base.dbu or base.tech is not TR1UM or layer not in _LAYERS
-            # A die or a pad selects rules at any distance, and so does a
-            # label or terminal in doubt.
-            or base.process._die is not None
+            or ed.top.layout().dbu != base.dbu
             or base.unknown_labels or base.witnesses)
 
 
 def _surroundings(base, layer, region):
     """Every complete polygon that a rule can combine with the drawing, or None."""
-    near = dict(base._drc_context({layer: region}))
-    # Diffusion belongs to a net only between its gates, and a well has the
-    # rules of the resistor or capacitor inside it. Both can be far away.
-    # A drawing that turns a well into another kind brings new rules to all of
-    # it, and to everything within the largest spacing of a well.
-    turns = layer in ("WN", "AR", "AC")
-    inside, reach = (tuple(near), base._u(14)) if turns else (("AR", "AC"), 0)
-    for owners, needed in ((("AN", "AP"), ("GC", "WN", "ESD")), (("WN",), inside)):
-        margin = reach if owners == ("WN",) else 0
-        boxes = [p.bbox().enlarged(margin) for k in owners for p in near[k].each()]
-        if boxes:
-            for k in needed:
-                near[k] = (near[k] + _near(base._raw[k], boxes)).merged()
-    if layer in base.process.role_cuts and not (near["AN"] + near["AP"]).interacting(region).is_empty():
-        # Each piece of the cut diffusion keeps the net of its own contacts,
-        # which can be far away. This can also change a device of the schematic.
-        return None
-    if layer not in ("M1", "V1", "M2"):
-        # One valid resistor activates the contact rules on all others.
-        for k in ("AR", "GR"):
-            if (layer == k or not near[k].is_empty()) and near[k].count() != base.layers[k].count():
-                return None
-    if not near["PO"].is_empty() or sum(r.count() for r in near.values()) > LIMIT:
+    near = base.process.click_context(layer, region, base._drc_context, lambda k, boxes: _near(base._raw[k], boxes))
+    if near is None or sum(r.count() for r in near.values()) > LIMIT:
         return None
     return near
 
@@ -106,7 +80,7 @@ def faults(ed, layer, shapes):
 
 
 def _faults(ed, layer, shapes):
-    if _whole_layout(ed, layer) or any(s.prop_id for s in shapes):
+    if _whole_layout(ed) or any(s.prop_id for s in shapes):
         return []
     base, region = ed.base, pya.Region()
     for shape in shapes:

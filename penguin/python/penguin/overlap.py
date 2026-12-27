@@ -213,8 +213,6 @@ def candidates(view, point, ed=None):
     linked = (ed is not None and ed.view == view and not ed.dirty and not view.is_transacting()
               and view.active_cellview().cell == ed.top and not view.active_cellview().context_path)
     tech = ed.base.tech if linked else editor.PROCESS
-    cuts = {name for a, b in tech.connections for name in (a, b)
-            if name not in tech.routing and any(name in stack for stack in tech.landings.values())}
     rows = []
     for path, outline in find(view, point):
         size = _size(outline.bbox())
@@ -231,7 +229,7 @@ def candidates(view, point, ed=None):
             note = ""
             if name in tech.routing:
                 kind, word = WIRE, pick("配線", "Wire")
-            elif name in cuts:
+            elif known and name in tech.cut_metals:
                 kind, word = CUT, pick("ビア", "Via")
             else:
                 kind, word = SHAPE, pick("図形", "Shape")

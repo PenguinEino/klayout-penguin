@@ -9,10 +9,11 @@ import unittest
 from unittest.mock import patch
 
 import pya
-from penguin import editor, net_window, stock_move, verify
+from penguin import click_window, editor, move_window, net_window, stock_move, verify
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import draw
+from test_design_technology import STACK
 
 B, P, Poly, T = pya.Box, pya.Point, pya.Polygon, pya.Trans
 
@@ -67,6 +68,24 @@ class MoveWindowTest(unittest.TestCase):
         if local is not None:
             self.assertEqual(self.move.oracle is None, local, (source, proposed, actual))
         return actual
+
+    def test_local_metal_requires_process_opt_in(self):
+        self.layout.technology_name = STACK.name
+        editor.put(self.top, "A", {"lo": pya.Region(B(0, 0, 4000, 4000))})
+        self.attach()
+        shape = next(self.top.shapes(self.layout.find_layer(*STACK.layers["lo"])).each())
+        source = ("lo", shape.polygon.dup(), shape.prop_id, hash(shape))
+        target = Poly(B(10000, 0, 14000, 4000))
+        self.assertIsNone(click_window._surroundings(self.ed.base, "lo", pya.Region(target)))
+        self.assertIsNone(move_window.isolate(self.ed, {source: target}))
+        self.assertIsNone(move_window.isolate_addition(self.ed, "lo", target))
+        self.assertIsNone(net_window.trial(self.ed, {source: target}))
+        # This synthetic layout has no cuts. Even when the adapter permits
+        # the shortcut, the detached cell must still use the design's grid.
+        with patch.object(self.ed.base.process, "isolated_metal", return_value=True):
+            trial, before, _ = move_window.isolate(self.ed, {source: target})
+            self.assertIs(before.tech, STACK)
+            self.assertEqual(editor.snapshot(trial.top_cell(), None).grid, self.ed.base.grid)
 
     def test_bank_move_and_partial_use_local_trials(self):
         # Match the offscreen stock latency fixture, including the nearby

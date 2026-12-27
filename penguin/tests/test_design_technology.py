@@ -4,10 +4,11 @@ from dataclasses import replace
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import pya
-from penguin import editor, schematic, stock_draw, streams, tech, ui, verify
+from penguin import connected, editor, native_via, schematic, stock_draw, streams, tech, ui, verify
 
 sys.path.insert(0, str(Path(__file__).parent))
 import draw
@@ -221,6 +222,43 @@ class DesignTechnology(unittest.TestCase):
         window.cm_undo()
         self.assertIsNone(self.top.property("older"))
         dock.tick()
+
+    def test_registered_vias(self):
+        self.assertIs(tech.registered()[0], editor.PROCESS)
+        self.assertIn(STACK, tech.registered())
+        native_via.install()
+        library = pya.Library.library_by_name("Penguin " + STACK.name, STACK.name)
+        self.assertEqual(set(library.layout().pcell_names()), {"first", "second"})
+        for name, layers in STACK.transitions.items():
+            via, = library.layout().pcell_declaration(name).via_types()
+            self.assertEqual([(v.layer, v.datatype) for v in (via.bottom, via.cut, via.top)],
+                             [STACK.layers[k] for k in layers])
+
+    def test_cut_metals(self):
+        self.assertEqual(STACK.cut_metals, {"a": {"lo", "mid"}, "b": {"mid", "hi"}})
+        # Only the landing and the extraction together identify a contact.
+        contact = replace(STACK, via_names=(), landings={"contact": STACK.landings["first"]},
+                          connections=(("a", "lo"), ("a", "hi"), ("b", "mid")))
+        self.assertEqual(contact.cut_metals, {"a": {"lo"}})
+        self.assertEqual(contact.transitions, {})
+
+    def test_connected_wires_follow_process_rules(self):
+        class DeviceRules(tech.ProcessRules):
+            def wire_exclusions(self):
+                return {"a": self.layers["hi"]}
+
+        # The same stack can be ordinary wiring or have a device contact at its bottom.
+        stack = editor.snapshot(self.top, None)
+        for layer in ("lo", "hi"):
+            editor.put(self.top, "A", stack.via(P(), layer))
+        seed = next(self.top.shapes(self.layout.layer(*STACK.layers["lo"])).each())
+        for process, route, net in ((STACK, set(STACK.layers), set(STACK.layers)),
+                                    (replace(STACK, rules_type=DeviceRules), {"lo"}, set(STACK.layers) - {"a"})):
+            base = editor.Physical(self.top, editor.anchors(self.top, None), process)
+            wires = connected.Wires(SimpleNamespace(top=self.top, base=base))
+            for stage, expected in ((connected.ROUTE, route), (connected.NET, net)):
+                found = wires.expand([("lo", seed)], stage)
+                self.assertEqual({k for k, _ in found.values()}, expected)
 
     def test_bind(self):
         for layer in STACK.layers:

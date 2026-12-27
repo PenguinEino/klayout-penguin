@@ -723,6 +723,22 @@ class Overlap(unittest.TestCase):
         self.click(pya.DPoint(-.52, 0))
         self.assertEqual(self.layers(), (False, ["M1"]))
 
+    def test_via_and_contact_candidates(self):
+        self.plain()
+        for x, lower, cut, upper in ((0, "M1", "V1", "M2"), (10000, "M1", "CO", "GC")):
+            for layer, half in ((lower, 2000), (upper, 2000), (cut, 700), ("WN", 4000)):
+                self.put(self.top, layer, B(x - half, -half, x + half, half))
+        self.attach(pya.DBox(-8, -8, 18, 8))
+        for x, upper, cut in ((0, "M2", "V1"), (10, "GC", "CO")):
+            point = pya.DPoint(x, 0)
+            rows = overlap.candidates(self.view, point, self.ed)
+            self.assertEqual([(r.kind, r.path.layer) for r in rows],
+                             [(kind, self.layout.find_layer(*editor.LAYERS[name])) for kind, name in
+                              ((overlap.WIRE, upper), (overlap.WIRE, "M1"), (overlap.CUT, cut), (overlap.SHAPE, "WN"))])
+            self.assertTrue(rows[2].text.startswith("ビア   " + cut))
+            self.click(point)
+            self.assertEqual(self.layers(), (False, [cut]))
+
     def test_wire_pieces_and_via(self):
         """One net on one layer is no question. A via wins over the wires below it."""
         self.plain()

@@ -123,6 +123,22 @@ class Connected(unittest.TestCase):
             self.assertEqual([overlap.describe(p) for p in self.view.object_selection], kept)
         self.assertEqual(verify.revision(self.top), before)
 
+    def test_drawn_device_excludes_only_overlapping_poly_and_contacts(self):
+        self.plain()
+        self.assertEqual(editor.PROCESS.cut_metals, {"V1": {"M1", "M2"}, "CO": {"M1", "GC"}})
+        for x, layer in ((0, "AN"), (10000, "AP")):
+            self.put(self.top, layer, B(x, 0, x + 5000, 5000))
+        self.attach()
+        wires = connected.Wires(self.ed)
+        shapes = pya.Shapes()
+        for x in (0, 10000):
+            touching = shapes.insert(B(x - 1000, 0, x, 1000))
+            crossing = shapes.insert(B(x - 500, 0, x + 500, 1000))
+            for layer in ("GC", "CO"):
+                self.assertTrue(wires.owned(layer, touching))
+                self.assertIn("手描きの素子", wires.refusal(layer, crossing))
+            self.assertTrue(wires.owned("M1", crossing))
+
     def test_unknown_short_and_cell(self):
         self.plain()
         self.wires(None, free=("M1", path((-20, 15), (-10, 15))), free2=("M1", path((-10, 15), (0, 15))))
