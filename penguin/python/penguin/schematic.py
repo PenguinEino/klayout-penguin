@@ -9,7 +9,6 @@ import hashlib
 import json
 import math
 import os
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -19,7 +18,7 @@ import time
 from importlib import import_module
 from .tech import current
 from .wording import say
-from . import device_copy, programs, schematic_spice as spice, static_bind, static_ports, steady_export
+from . import device_copy, programs, schematic_spice as spice, static_bind, static_ports, steady_export, system
 from .terminal_swap import other_pin
 
 TECH = current()
@@ -51,16 +50,13 @@ def _known(path):
 
     Every change of the content sets the time of the last status change, which touch and cp -p do not turn back.
     """
-    def state():
-        s = os.stat(path)
-        return s.st_ctime_ns, s.st_mtime_ns, s.st_size, s.st_ino, s.st_dev
-    before = state()
+    before = system.file_version(path)
     found = _seen.get(path)
     if found and found[0] == before:
         return found[1]
     digest = _hash(path)
     # A file that changed a moment ago could change again within the same tick of its clock.
-    if state() == before and time.time_ns() - before[0] > 2_000_000_000:
+    if system.file_version(path) == before and time.time_ns() - before[-1] > 2_000_000_000:
         _seen[path] = before, digest
     else:
         _seen.pop(path, None)
@@ -269,9 +265,9 @@ def _export(source):
         if result.returncode or not output.is_file() or not spice_file.is_file():
             raise ValueError(f"Xschem failed ({result.returncode}) on {source.name}. "
                              f"Check symbols and ERC. {(result.stderr + result.stdout)[-600:]}")
-        header = Path(str(output) + ".header").read_text()
+        header = Path(str(output) + ".header").read_text(encoding="utf-8")
         sample = Path(str(output) + ".symbol")
-        text, data = spice_file.read_text(), output.read_text()
+        text, data = spice_file.read_text(encoding="utf-8"), output.read_text(encoding="utf-8")
         symbols = {header: _hash(sample)} if sample.is_file() else {}
     used = {bytes.fromhex(row.split("\t")[3]).decode("utf-8") for row in data.splitlines() if "\t" in row}
     return (text, data, header, symbols), {header, *used, *spice.sources(text)}
@@ -321,12 +317,12 @@ def _read(source, cache, stack, overrides):
 
 def _write(path, content):
     path = Path(path)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False) as f:
         tmp = Path(f.name)
         try:
             f.write(content)
             f.close()
-            tmp.replace(path)
+            system.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -573,7 +569,7 @@ class Bridge:
         """Refresh cross-probe identities without closing a user's Xschem window."""
         self.project = project
         for name in ("to-xschem", "to-klayout"):
-            (self._dir / name).unlink(missing_ok=True)
+            system.unlink(self._dir / name)
         self._last = {}
         self._targets = {}
         self._terminals = terminal_map(project)
@@ -642,7 +638,7 @@ class Bridge:
         if self._current():
             _write(path, message)
         else:
-            path.unlink(missing_ok=True)
+            system.unlink(path)
 
     def highlight(self, net, prefix=""):
         if prefix:
@@ -675,7 +671,7 @@ class Bridge:
 
     def cancel_highlight(self):
         """A new selection may have no target. Retire the preceding one."""
-        (self._dir / "to-xschem").unlink(missing_ok=True)
+        system.unlink(self._dir / "to-xschem")
 
     def discard_probes(self):
         """Drop both a pending delivery and any already decoded command."""
@@ -688,7 +684,7 @@ class Bridge:
     def _receive(self):
         path = self._dir / "to-klayout"
         try:
-            return path.rename(self._dir / "reading")
+            return system.replace(path, self._dir / "reading")
         except FileNotFoundError:
             return None
 

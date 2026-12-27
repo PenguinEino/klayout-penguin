@@ -12,7 +12,7 @@ import tempfile
 import time
 from xml.etree import ElementTree
 
-from . import programs, schematic, signoff, snapshot
+from . import programs, schematic, signoff, snapshot, system
 from .physical import Physical
 from .tech import current, pya
 from .wording import say
@@ -223,7 +223,7 @@ def side_by_side():
     """Whether DRC and LVS may run at once: one core each, and as many left to the editor and the rest."""
     try:
         cores = len(os.sched_getaffinity(0))
-    except AttributeError:  # macOS
+    except AttributeError:  # macOS and Windows
         cores = os.cpu_count() or 1
     return cores >= 4
 
@@ -246,9 +246,8 @@ class Deck:
         self.commands.append(cmd)
         with log.open("wb") as stream:
             # A dedicated process group lets cancel reap helpers the deck spawns.
-            self.processes.append(subprocess.Popen(cmd, cwd=self.directory, env=verifier_env(),
-                                                   stdout=stream, stderr=subprocess.STDOUT,
-                                                   start_new_session=True))
+            self.processes.append(system.start(cmd, cwd=self.directory, env=verifier_env(),
+                                               stdout=stream, stderr=subprocess.STDOUT))
 
     def _await(self, process, log):
         self.process, self.log = process, log
@@ -260,8 +259,6 @@ class Deck:
         self.cancelled = True
         # Target only the Popen handles created by this job, never a process
         # name, saved PID, or a command read from an external record.
-        # The group id is the Popen child's PID, which stays reserved until
-        # wait() reaps it, so the signal cannot reach an unrelated group.
         for process in self.processes:
             programs.stop_child(process)
         for process in self.processes:
@@ -530,7 +527,7 @@ class Job(Deck):
         with staged.open("x", encoding="utf-8") as output:
             output.write(json.dumps(result, indent=2) + "\n")
         self.check_files(result)
-        staged.replace(self.directory / self.record)
+        system.replace(staged, self.directory / self.record)
         # A change while the record is being installed leaves .incomplete.
         self.check_files(result)
         self.incomplete.unlink()

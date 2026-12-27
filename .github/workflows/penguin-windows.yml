@@ -1,0 +1,250 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Penguin Windows
+run-name: Windows · ${{ inputs.compile && 'compile all, ' || '' }}package
+
+# Manual builds only. Leave compile off to repackage a previous build on the same branch.
+"on":
+  workflow_dispatch:
+    inputs:
+      compile:
+        description: "Compile on three machines first (cold cache or large native changes)."
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: penguin-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}\ccache
+  CCACHE_COMPILERCHECK: content
+  CCACHE_MAXSIZE: 2G
+  PENGUIN_REVISION: package
+  PYTHONUTF8: "1"
+
+defaults:
+  run:
+    # The shell of MSYS2. A login shell would first set up a home folder.
+    shell: C:\msys64\usr\bin\bash.exe --noprofile --norc -eo pipefail {0}
+
+jobs:
+  compile:
+    name: Compile ${{ matrix.part }} of 3
+    if: inputs.compile
+    runs-on: windows-2025
+    timeout-minutes: 210
+    strategy:
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - name: Keep the line ends of the repository
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: klayout-penguin
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/testdata/
+
+      - uses: ./klayout-penguin/.github/actions/windows-toolchain
+
+      - name: Restore compiled objects
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ccache
+          key: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-${{ matrix.part }}-
+
+      - name: Compile
+        id: build
+        run: |
+          PATH=/ucrt64/bin:/usr/bin
+          cd /d/penguin
+          source/penguin/package/windows/build.sh build --objects ${{ matrix.part }}/3
+
+      # Save partial work after a compiler error, too.
+      - name: Save compiled objects
+        if: always() && steps.build.outcome != 'skipped' && steps.build.outcome != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ccache
+          key: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Keep compiler diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compiler-${{ matrix.part }}-${{ github.run_attempt }}
+          path: D:/penguin/build/*.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  package:
+    name: Build and test the portable ZIP
+    needs: compile
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: windows-2025
+    timeout-minutes: 330
+    steps:
+      - name: Keep the line ends of the repository
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: klayout-penguin
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/testdata/
+
+      - uses: ./klayout-penguin/.github/actions/windows-toolchain
+
+      # A packaging fix can retry the smoke test without compiling or linking again.
+      - name: Identify native inputs
+        id: inputs
+        shell: pwsh
+        env:
+          CONFIG_HASH: ${{ hashFiles('klayout-penguin/version.sh', 'klayout-penguin/penguin/package/windows/build.sh', 'klayout-penguin/penguin/package/windows/lock.py', 'klayout-penguin/penguin/package/windows/packages.lock', 'klayout-penguin/.github/actions/windows-toolchain/action.yml') }}
+        run: |
+          $tree = git -C klayout-penguin rev-parse HEAD:src
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "key=windows-native-$tree-$env:CONFIG_HASH" >> $env:GITHUB_OUTPUT
+
+      - name: Restore linked binaries
+        id: native
+        if: ${{ !inputs.compile }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build
+          key: ${{ steps.inputs.outputs.key }}
+
+      # Each part supplies different objects. A rerun may have reused successful jobs from an earlier attempt.
+      - name: Restore part 1
+        if: inputs.compile
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ccache
+          key: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-1-${{ github.run_id }}-
+      - name: Restore part 2
+        if: inputs.compile
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ccache
+          key: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-2-${{ github.run_id }}-
+      - name: Restore part 3
+        if: inputs.compile
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ccache
+          key: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-3-${{ github.run_id }}-
+      - name: Restore compiled objects
+        if: ${{ !inputs.compile && steps.native.outputs.cache-hit != 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ccache
+          key: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-all-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-all-
+
+      - name: Build
+        id: build
+        if: steps.native.outputs.cache-hit != 'true'
+        run: |
+          PATH=/ucrt64/bin:/usr/bin
+          cd /d/penguin
+          source/penguin/package/windows/build.sh build
+
+      - name: Save compiled objects
+        if: always() && steps.build.outcome != 'skipped' && steps.build.outcome != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ccache
+          key: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-all-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Collect linked binaries
+        if: steps.native.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          foreach ($dir in '.', 'db_plugins', 'lay_plugins') {
+            New-Item -ItemType Directory -Force "build\$dir" | Out-Null
+            Copy-Item "D:\penguin\build\$dir\*.dll" "build\$dir"
+          }
+          Copy-Item D:\penguin\build\klayout.exe build
+
+      - name: Save linked binaries
+        if: steps.native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build
+          key: ${{ steps.inputs.outputs.key }}
+
+      - name: Pack
+        shell: pwsh
+        env:
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          $options = @()
+          if ($env:PRIVATE -eq 'false') { $options = @('--commit', $env:GITHUB_SHA) }
+          python klayout-penguin\penguin\package\windows\pack.py build C:\msys64 packages @options
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Test the extracted ZIP without the build tree or MSYS2
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          $zip = @(Get-ChildItem packages\klayout-penguin-*-windows-x64.zip -File)
+          if ($zip.Count -ne 1) { throw 'Expected exactly one portable ZIP' }
+          $hash = (Get-FileHash $zip[0].FullName -Algorithm SHA256).Hash
+          Rename-Item C:\msys64 msys64-away
+          Rename-Item D:\penguin penguin-away
+          Rename-Item build build-away
+          Rename-Item packages assembled
+          New-Item -ItemType Directory packages | Out-Null
+          Move-Item "assembled\$($zip[0].Name)" packages
+          pwsh -NoProfile -File .\klayout-penguin\penguin\package\windows\try.ps1 packages results
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($report in 'checks', 'start') {
+            $result = Get-Content -Raw "results\試験 結果\$report.json" | ConvertFrom-Json
+            if ($result.ok -isnot [bool] -or !$result.ok) { throw "Failed smoke report: $report" }
+          }
+          if ((Get-FileHash $zip[0].FullName -Algorithm SHA256).Hash -ne $hash) { throw 'ZIP changed during testing' }
+          "$hash  $($zip[0].Name)" | Tee-Object results\SHA256SUMS >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Keep build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ github.run_attempt }}
+          path: |
+            D:/penguin/build/*.log
+            D:/penguin-away/build/*.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Keep the test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: klayout-penguin-windows-results-${{ github.run_attempt }}
+          path: results
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Keep only the verified ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: packages/klayout-penguin-*-windows-x64.zip
+          archive: false
+          retention-days: 7
+          if-no-files-found: error

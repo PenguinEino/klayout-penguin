@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 
-from . import programs, streams, unconnected, verify
+from . import programs, streams, system, unconnected, verify
 from .tech import pya
 from .wording import reason, say
 
@@ -64,9 +64,9 @@ class Run:
         env = dict(os.environ, KLAYOUT_HOME=str(self.folder / "home"))
         # Not -b: it skips the PDK macro that registers the PCells the devices are compared with.
         with (self.folder / "log").open("wb") as log:
-            self.process = subprocess.Popen(
+            self.process = system.start(
                 [programs.klayout() or "klayout", "-zz", "-nc", "-r", str(Path(__file__).resolve().with_name("save_worker.py"))],
-                env=env, cwd=self.folder, start_new_session=True, stdout=log, stderr=subprocess.STDOUT)
+                env=env, cwd=self.folder, stdout=log, stderr=subprocess.STDOUT)
 
     @property
     def seconds(self):

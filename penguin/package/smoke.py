@@ -111,12 +111,21 @@ def started():
     library = pya.Library.library_by_name("TR-1um", "TR-1um") or pya.Library.library_by_name("TR-1um")
     expect(library.layout().pcell_id("fet_n") is not None, True, "Transistor of the library")
     where = "in a build tree"
+    if sys.platform == "win32" and os.environ.get("PENGUIN_SMOKE"):
+        expect(programs.packaged(), True, "Package bootstrap")
+        expect(bool(programs.find_xschem()), False, "Test without Xschem")
     if programs.packaged():
         program = Path(os.environ["PENGUIN_KLAYOUT"])
         root = next(p for p in program.parents if p in HERE.parents)
         # Python itself, the process kit and the settings must not come from elsewhere.
         for what, path in (("Python", os.__file__), ("PDK", os.environ["PDK_ROOT"]), ("Penguin", ui.__file__)):
             expect(root in Path(path).resolve().parents, True, f"{what} in {root}, but {path}")
+        if sys.platform == "win32":
+            import _ctypes
+            import msvcrt
+            expect(root in Path(_ctypes.__file__).resolve().parents, True, "Bundled ctypes")
+            expect(hasattr(msvcrt, "locking"), True, "Windows file locks")
+            expect(Path(os.environ["PDK_ROOT"]).resolve(), HERE.parents[1] / "pdk", "Bundled TR-1um")
         expect(pya.MainWindow.instance().initial_technology, "TR-1um", "First technology")
         where = (HERE.parents[1] / "VERSION").read_text(encoding="utf-8").splitlines()[0]
     return f"{where}, {pya.Application.instance().version()}, Python {sys.version.split()[0]}"
@@ -141,6 +150,84 @@ class Session:
         while time.monotonic() < end:
             self.pya.QApplication.processEvents()
             time.sleep(.005)
+
+    def new_layout(self):
+        """File > New Layout, a box and the DRC button. No save, Attach or schematic."""
+        from penguin import editor
+        pya, panel = self.pya, self.panel
+        dialogs = []
+
+        def accept():
+            dialog = pya.QApplication.activeModalWidget()
+            if dialog:
+                dialogs.append(dialog.objectName)
+                if dialogs == ["new_layout_properties_dialog"]:
+                    fields = {w.objectName: w for w in pya.QApplication.allWidgets() if w.window() == dialog}
+                    fields["topcell_le"].text = "FRESH"
+                    fields["window_le"].text = "16"
+                    dialog.accept()
+                else:
+                    dialog.reject()
+
+        timer = pya.QTimer(self.window)
+        timer.timeout += accept
+        timer.start(20)
+        try:
+            self.window.call_menu("cm_new_layout")
+        finally:
+            timer.stop()
+            timer.timeout -= accept
+        expect(dialogs, ["new_layout_properties_dialog"], "New Layout dialog")
+        self.view = self.window.current_view()
+        cv = self.view.active_cellview()
+        self.top = cv.cell
+        ed = panel.require()
+        expect((ed.top, ed.project, cv.technology), (self.top, None, "TR-1um"), "New layout")
+        expect((ed.mode, ed.protect, panel.snap.checked), (editor.WHILE_DRAWING, True, True), "Drawing protection")
+        expect((panel.buttons["DRC"].enabled, panel.buttons["LVS"].enabled), (True, False), "Verification buttons")
+        self.wait()
+        self.canvas = next(w for w in pya.QApplication.allWidgets() if w.isVisible() and w.objectName == "canvas")
+        self.canvas.setFocus()
+        layer = self.view.begin_layers()
+        while not layer.at_end() and (layer.current().source_layer, layer.current().source_datatype) != (13, 0):
+            layer.next()
+        expect(layer.at_end(), False, "M1 in the layer list")
+        self.view.current_layer = layer
+        self.view.switch_mode("box")
+        self.wait()
+        self.click(-4, -3)
+        self.click(0, 3)
+        self.view.switch_mode("select")
+        self.wait(.3)
+        expect(self.metal().count(), 1, "M1 box")
+        # The stock editor permits edits of existing shapes and marks new violations.
+        manager = self.window.manager()
+        manager.transaction("too close")
+        self.top.shapes(self.top.layout().layer(13, 0)).insert(pya.DBox(.5, -2, 4, 2))
+        manager.commit()
+        self.wait(.6)
+        expect("M1.S1" in {issue.rule for issue in panel.listed}, True, "Live spacing check")
+        expect(bool(panel.passing.frames), True, "Spacing marker")
+        self.shot("new-spacing")
+        self.window.call_menu("cm_undo")
+        self.wait(.6)
+        expect((self.metal().count(), bool(panel.passing.frames)), (1, False), "Undo spacing violation")
+        expect("M1.S1" in {issue.rule for issue in panel.listed}, False, "Spacing issue cleared after undo")
+        # Supply the answer to the folder picker, then use the same button as the user.
+        panel.verify_folders[ed] = self.out / "new"
+        panel.buttons["DRC"].click()
+        job = panel.job
+        expect(job is not None, True, "DRC started (" + panel.status.text + ")")
+        end = time.monotonic() + 330
+        while panel.job and time.monotonic() < end:
+            self.wait(.05)
+        expect(panel.job is None and bool(panel.report), True, "DRC finished (" + panel.status.text + ")")
+        expect(panel.report["drc_count"], 0, "DRC on the new drawing")
+        expect((bool(cv.filename()), cv.is_dirty(), ed.protect), (False, True, True), "Still unsaved and protected")
+        self.shot("new")
+        self.window.close_current_view()
+        self.wait()
+        return "TR-1um, unsaved, protected, M1.S1 marked, undo, DRC 0"
 
     def open(self, path=EXAMPLE):
         self.window.load_layout(str(path), 1)
@@ -319,6 +406,7 @@ def checks(out):
     steps = Steps("checks")
     steps.run("start", started)
     session = Session(out)
+    steps.run("new layout", session.new_layout)
     steps.run("open the example", session.open)
     steps.run("official DRC and LVS of the example", lambda: session.judge("example", False, True))
     steps.run("draw a wire", session.draw)

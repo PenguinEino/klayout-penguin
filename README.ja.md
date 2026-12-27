@@ -48,6 +48,14 @@ KLayout 0.30.13 をもとにした、IC のレイアウトを描くための非�
 
 ## 入れ方
 
+### Windows 10 / 11 x64（試験版）
+
+1. [ビルド手順](penguin/package/windows/README.md)に沿って ZIP を作り、全体を展開します。試験版は未署名です。
+2. 展開したフォルダーの **KLayout Penguin.exe** をダブルクリックします。Python、Ruby、TR-1um の PDK は同梱しています。
+3. **File → New Layout** で新しい図を作ると、保存する前から吸着と DRC が使えます。`.sch` の回路図を読むときだけ、別途 Xschem が必要です。
+
+### macOS と Linux
+
 1. 最初の 1 回だけ、[PenguinEino/eda](https://github.com/PenguinEino/eda) の「インストール」のとおりに Nix を入れます。キャッシュの設定を飛ばすと KLayout のビルドが始まり、長くかかります。
 2. 次のコマンドで起動します。
 
@@ -62,7 +70,7 @@ nix run github:PenguinEino/eda#klayout-penguin
 ## 対応
 
 - PDK: いまは OpenSUSI の TR-1um だけです。
-- OS: macOS 14 以降（Apple Silicon）、Linux（x86_64）。Windows、Intel の Mac、ARM の Linux には対応していません。
+- OS: macOS 14 以降（Apple Silicon）、Linux（x86_64）。Windows 10 / 11 x64 は試験版です。Intel の Mac、ARM の Linux には対応していません。
 
 ## 今の状態
 
