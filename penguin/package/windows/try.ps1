@@ -80,18 +80,23 @@ function Test-PenguinWindow([string]$Name, [string]$Root, [string]$TempDir, [str
         }
         # Wait for redirected streams even after an early exit.
         $window.WaitForExit()
-        "Passed: $passed; stopped by test: $stopped; title: $title" | Set-Content -LiteralPath $status
-        'Exit: {0} (0x{0:X8})' -f $window.ExitCode | Add-Content -LiteralPath $status
+        # A built-in Python macro can fail even when the main window opens.
+        $missingModule = $false
         foreach ($file in "$Name.log", "$Name-errors.log", "$Name-klayout.log") {
             $path = Join-Path $Root $file
             if (Test-Path -LiteralPath $path -PathType Leaf) {
                 $text = [IO.File]::ReadAllText($path)
+                if ($text.Contains('ModuleNotFoundError')) { $missingModule = $true }
                 $text.Replace($Root, '<test>').Replace($Root.Replace('\', '/'), '<test>') |
                     Set-Content -NoNewline -LiteralPath (Join-Path $results $file)
             }
         }
+        if ($missingModule) { $passed = $false }
+        "Passed: $passed; stopped by test: $stopped; title: $title" | Set-Content -LiteralPath $status
+        'Exit: {0} (0x{0:X8})' -f $window.ExitCode | Add-Content -LiteralPath $status
         Get-Content -LiteralPath $status
     }
+    if ($missingModule) { throw "ModuleNotFoundError during $Name" }
 }
 
 try {

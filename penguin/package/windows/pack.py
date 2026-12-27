@@ -41,10 +41,13 @@ PYTHON_WITHOUT = ("config-*", "ensurepip", "idlelib", "site-packages/*", "tkinte
                   *(f"lib-dynload/{name}.*" for name in ("_tkinter", "_curses", "_curses_panel", "_dbm", "_gdbm",
                     "readline", "_test*", "_xx*", "xx*", "_ctypes_test")))
 RUBY_WITHOUT = ("bundler*", "irb*", "rdoc*", "mkmf.rb")
-# PythonInterpreter prepends pymod beside klayout_pya.dll and imports pya at startup.
+# PythonInterpreter imports pya from pymod. The built-in qt_helper macro also imports klayout.QtCore.
+KLAYOUT_MODULES = ("tl", "db", "pya", "lay", "lib", "rdb", "pex")
+QT_MODULES = ("QtCore", "QtGui", "QtWidgets", "QtNetwork", "QtPrintSupport", "QtXml", "QtCore5Compat")
 PYMOD = ("pymod/pya/__init__.py", "pymod/klayout/__init__.py", "pymod/klayout/db/pcell_declaration_helper.py",
-         *(f"pymod/klayout/{module}/__init__.py" for module in ("tl", "db", "pya")),
-         *(f"pymod/klayout/{module}core.pyd" for module in ("tl", "db", "pya")))
+         *(f"pymod/klayout/{module}/__init__.py" for module in KLAYOUT_MODULES),
+         *(f"pymod/klayout/{module}core.pyd" for module in KLAYOUT_MODULES),
+         *(f"pymod/klayout/{module}.pyd" for module in QT_MODULES))
 # Where MSYS2 names no license, or that of a whole project instead of the DLL here, or leaves out the text.
 # A text from the source of the same version has its SHA-256, so that a new version in packages.lock stops here.
 LICENSES = {
