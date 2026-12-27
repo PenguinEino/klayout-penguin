@@ -3,6 +3,8 @@
 # From one pointer motion until the canvas is painted again, with Path and with a dragged device,
 # beside the same motions in KLayout without Penguin. Offscreen: this is not the speed of a real screen.
 # FRAME_SCENES="inverter nand chain shared" and FRAME_TOOLS="path device" select less.
+# For 100 devices including the live checks and line totals, use FRAME_SCENES=hundred
+# FRAME_TOOLS=device FRAME_KINDS=0 PENGUIN_MODE=Enforce FRAME_DETAILS=1.
 # QT_SCALE_FACTOR=2 (default) paints as many pixels as a Retina screen.
 # FRAME_PROFILE=1 prints a Python profile to the .log files, FRAME_PROFILE=first only of the first motion. FRAME_KINDS="0 1" selects Penguin (0) and plain (1).
 # FRAME_TRACE=1 measures nothing. It writes what the canvas shows after every motion, to compare two versions with diff.

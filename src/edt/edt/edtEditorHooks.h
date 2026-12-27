@@ -32,6 +32,7 @@
 #include "tlLog.h"
 #include "tlObjectCollection.h"
 
+#include <functional>
 #include <set>
 #include <string>
 
@@ -97,6 +98,8 @@ public:
   virtual void end_new_shapes () { }
   virtual void commit_shapes () { }
   virtual void end_create_shapes () { }
+  //  Dispatch the existing callback with the result of this session only.
+  void finish_create_shapes (bool rolled_back);
 
   //  instance creation protocol
   virtual void begin_create_instances (lay::CellViewRef & /*cv*/) { }
@@ -182,6 +185,9 @@ public:
    */
   static tl::weak_collection<EditorHooks> get_editor_hooks (const std::string &for_technology);
 
+  // Capture the targets of an explicit Cancel. Run only after it completes.
+  static std::function<void ()> prepare_cancel (lay::LayoutViewBase *view);
+
 private:
   std::set<std::string> m_technologies;
   std::string m_name;
@@ -195,9 +201,10 @@ private:
 bool request_point_veto (const tl::weak_collection<EditorHooks> &hooks, const std::string &tool,
                          const db::Shape &shape, const db::CplxTrans &view_trans);
 
-// Optional script constraint for a new instance. Keep the public EditorHooks vtable unchanged.
+// Optional script constraint for a new instance or a single moving instance.
 db::DVector constrain_instance (const tl::weak_collection<EditorHooks> &hooks, const db::Instance &instance,
-                                const db::DPoint &target, const db::DVector &grid, const db::CplxTrans &view_trans);
+                                const db::DPoint &target, const db::DVector &grid, const db::CplxTrans &view_trans,
+                                bool moving = false);
 
 // Optional script constraint. Keep the public EditorHooks vtable unchanged.
 db::DVector constrain (const tl::weak_collection<EditorHooks> &hooks, const std::string &tool,

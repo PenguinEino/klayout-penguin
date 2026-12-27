@@ -30,6 +30,9 @@ class Observer(pya.EditorHooks):
 
     def end_create_shapes(self):
         self.events.append("end")
+        self.rollback = self.shape_rolled_back()
+        if self.throw_end:
+            raise ValueError("injected end failure")
 
 
 class Predicate(Observer):
@@ -75,6 +78,12 @@ class NativeShapes(unittest.TestCase):
     def reset_events(self):
         for hook in self.check, self.observer:
             hook.events, hook.previews = [], []
+            hook.rollback, hook.throw_end = None, False
+
+    def assert_rollback(self, expected):
+        for hook in self.check, self.observer:
+            self.assertIs(hook.rollback, expected)
+            self.assertFalse(hook.shape_rolled_back())  # Outside end_create_shapes.
 
     def draw(self, tool, end=10):
         if tool == "box":
@@ -117,6 +126,7 @@ class NativeShapes(unittest.TestCase):
         self.assertFalse(self.view.is_dirty() or self.cv.is_dirty() or gui.window.manager().has_undo())
         self.assertEqual(self.check.events, ["begin", "veto", "end"])
         self.assertEqual(self.observer.events, ["begin", "end"])
+        self.assert_rollback(False)
         self.assertEqual(witness.counts(), (0, 0, 0))
         self.assertEqual(snapshot(self.shapes.each()), before)
         self.assertEqual(self.check.target, self.check.final)
@@ -132,6 +142,7 @@ class NativeShapes(unittest.TestCase):
         self.draw(tool)
         self.assertEqual(self.check.events, ["begin", "veto", "commit", "end"])
         self.assertEqual(self.observer.events, ["begin", "commit", "end"])
+        self.assert_rollback(False)
         self.assertEqual(self.check.added, added)
         self.assertEqual(witness.counts(), (1, 0, 1))
         expected = sorted(added + (before if operation == "add" else []))
@@ -181,9 +192,7 @@ class NativeShapes(unittest.TestCase):
         self.assertEqual(self.check.events, ["begin", "commit", "end"])
         self.assertNotEqual(self.state(), self.original)
 
-    def test_exception_keeps_guard(self):
-        self.mode("box")
-        self.check.throw = True
+    def draw_with_error(self, expected):
         with tempfile.TemporaryFile() as log:
             saved = os.dup(2)
             try:
@@ -195,11 +204,44 @@ class NativeShapes(unittest.TestCase):
             log.seek(0)
             diagnostic = log.read().decode()
         self.assertEqual([s for s in diagnostic.splitlines() if s.startswith("ERROR:")],
-                         ["ERROR: ValueError: injected shape failure in EditorHooks.veto_shapes"], diagnostic)
+                         ["ERROR: ValueError: " + expected], diagnostic)
+
+    def test_exception_keeps_guard(self):
+        self.mode("box")
+        self.check.throw = True
+        self.draw_with_error("injected shape failure in EditorHooks.veto_shapes")
         # The guard rolled the transaction back, so there is no commit.
         self.assertEqual(self.check.events, ["begin", "veto", "end"])
+        self.assert_rollback(True)
         self.assertTrue(self.ed.guard.vetoed)
         self.assertIn("Short", self.ed.rejected)
+        self.assertEqual(self.state(), self.original)
+
+    def test_rollback_scope(self):
+        self.mode("box")
+        self.check.reject = False
+        self.check.throw_end = True
+        self.draw_with_error("injected end failure in EditorHooks.end_create_shapes")
+        self.assert_rollback(True)
+        self.assertTrue(self.ed.guard.vetoed)
+        self.assertEqual(self.state(), self.original)
+
+        self.reset_events()
+        self.mouse(0, 1)  # Retry the same box, stopping short of B.
+        self.assertEqual(self.check.events, ["begin", "veto", "commit", "end"])
+        self.assert_rollback(False)
+        self.assertNotEqual(self.state(), self.original)
+        self.command("cm_undo")
+        self.assertEqual(self.state(), self.original)
+
+        self.reset_events()
+        self.view.set_config("combine-mode", "erase")
+        self.mode("box")
+        self.mouse(-2, 5)
+        self.mouse(2, 9)
+        self.assertEqual((self.check.removed, self.check.added), ([], []))
+        self.assertEqual(self.check.events, ["begin", "veto", "commit", "end"])
+        self.assert_rollback(False)
         self.assertEqual(self.state(), self.original)
 
 

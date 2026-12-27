@@ -99,27 +99,43 @@ def rules(findings, wording=None, brief=None):
             same[title] = code, text, body, repair, limit, places
             continue
         # The official deck checks some limits twice under different names.
-        known, boxes = same[title][-1], pya.Shapes()
-        for place in known:
-            boxes.insert(place.box.enlarged(1))
-        for place in places:
-            twin = next((k for k, p in enumerate(known) if _same_place(p.box, place.box)), None) \
-                if not place.box.empty() and next(boxes.each_touching(place.box), None) else None
-            if twin is None:
-                known.append(place)
-            else:
-                # Only one of the two may carry the measured distance.
-                shown, other = known[twin], place
-                if shown.measure is None:
-                    shown, other = other, shown
-                known[twin] = shown._replace(items=shown.items | other.items,
-                                             also=(*shown.also, other._replace(also=()), *other.also))
+        _combine(same[title][-1], places)
     for title, (code, text, body, repair, limit, places) in same.items():
         short = brief or names and names.brief
         name, limits = short(code, text) if short else (code, ())
         yield Problem("rule", title, tuple(filter(None, (body,))), repair, places[0].box,
                       net=places[0].net, places=tuple(places), key=("rule", code, text, limit),
                       brief=name, limit=limits)
+
+
+def _combine(known, places):
+    """Match another rule to the first row at the same place, in report order."""
+    before, changed = pya.Shapes(), pya.Shapes()
+
+    def index(boxes, row):
+        boxes.insert(known[row].box.enlarged(1), pya.Layout.properties_id({1: row}))
+
+    for row in range(len(known)):
+        index(before, row)
+    for place in places:
+        # A marker away from every earlier rule starts its own row. Near
+        # one, consider also the rows added or resized by this rule so far.
+        hits = [] if place.box.empty() else [s.property(1) for s in before.each_touching(place.box)]
+        if hits:
+            hits.extend(s.property(1) for s in changed.each_touching(place.box))
+        twin = min((i for i in hits if _same_place(known[i].box, place.box)), default=None)
+        if twin is None:
+            known.append(place)
+            index(changed, len(known) - 1)
+            continue
+        # Only one of the two may carry the measured distance.
+        shown, other = known[twin], place
+        if shown.measure is None:
+            shown, other = other, shown
+        known[twin] = shown._replace(items=shown.items | other.items,
+                                     also=(*shown.also, other._replace(also=()), *other.also))
+        if shown is place and shown.box != other.box:
+            index(changed, twin)
 
 
 def _same_place(a, b):

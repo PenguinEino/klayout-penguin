@@ -16,7 +16,8 @@ LIMIT = 2000  # Shapes around one short. Beyond that the caller keeps its single
 
 def _own(anchors, layer, polygon, unit):
     """The nets of the terminals of ``unit`` in this shape, or of labels and ports without a unit."""
-    return {a.net for a in anchors.get((layer, unit), ()) if polygon.bbox().contains(a.point) and polygon.inside(a.point)}
+    box = polygon.bbox()
+    return {a.net for a in anchors.get((layer, unit), ()) if box.contains(a.point) and polygon.inside(a.point)}
 
 
 def _before(prior, layer, polygon):
@@ -142,21 +143,34 @@ def find(top, state, key, nets, tag, prior=None, kept=None, edit=None):
             head = a.label.split("/", 1)[0].split(".", 1)[0]
             anchors[a.layer, head if head in units else ""].append(a)
     shapes, index, late = [], {}, set()
+    simple = None
     for layer in layers:
         number = layout.find_layer(*state.tech.layers[layer])
         metal = state._ext.shapes_of_net(net, state._conductors[layer], True)
         if number is None or metal.is_empty():
             continue
-        box, near = pya.Shapes(), top.begin_shapes_rec_touching(number, metal.bbox())
+        # A net can cross the whole layout but touch just a few scattered
+        # cuts. Keep the same traversal order and cluster test, narrowing
+        # the search only where every box transforms exactly in both directions.
+        search = metal.bbox()
+        if 1 < metal.count() <= LIMIT:
+            if simple is None:
+                simple = all(not i.is_complex() for c in [top.cell_index(), *top.called_cells()]
+                             for i in layout.cell(c).each_inst())
+            if simple:
+                search = metal.extents()
+        box, near = pya.Shapes(), pya.RecursiveShapeIterator(layout, top, number, search, False)
         while not near.at_end():
-            shape, path = near.shape(), near.path()
-            near_trans = near.trans()
-            near.next()
+            shape = near.shape()
             if not (shape.is_box() or shape.is_polygon() or shape.is_path()):
+                near.next()
                 continue
-            polygon = shape.polygon.transformed(near_trans)
+            polygon = shape.polygon.transformed(near.trans())
             if state._cluster(layer, polygon.point_hull(0)) != key:
+                near.next()
                 continue
+            path = near.path()
+            near.next()
             unit = (schematic.instance_name(path[0].inst()) or f"cell {len(shapes)}") if path else ""
             own = {tag(shape)} & nets if not path else set()
             own = own or _own(anchors, layer, polygon, unit)
@@ -195,7 +209,8 @@ def _meet(shapes, index, state, late):
         fixed = set(i for i, own in enumerate(nets) if own)
         while queue:
             i = queue.popleft()
-            near.setdefault(i, list(touching(i)))
+            if i not in near:
+                near[i] = list(touching(i))
             for j in near[i]:
                 if j in fixed or j in wait or within and not (shapes[i][2] and shapes[i][2] == shapes[j][2]):
                     continue

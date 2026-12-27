@@ -30,7 +30,7 @@ class Hold:
         self.tracking = tracking
         self.replaying = self.swapped = self.pressed = False
         self.down = False  # The key itself. The dock can start its own state afresh meanwhile.
-        self.clicked = None  # Where the last click with the key was.
+        self.clicked = None  # A fixed point in this drawing, even across several key presses.
         self.saved = None  # (view, settings) while the key is down.
 
     def applies(self):
@@ -72,9 +72,17 @@ class Hold:
             return False
         keys = int(qt.ControlModifier) | int(qt.MetaModifier)
         if kind in (ev.KeyPress, ev.KeyRelease):
+            if event.isAutoRepeat():
+                return False
+            down = kind == ev.KeyPress
+            modifiers = int(event.modifiers)
             own = {int(qt.Key_Control): int(qt.ControlModifier), int(qt.Key_Meta): int(qt.MetaModifier)}.get(event.key())
-            if own is not None and not event.isAutoRepeat():
-                self.switch(kind == ev.KeyPress or bool(int(event.modifiers) & keys & ~own))
+            if own is not None:
+                held = down or bool(modifiers & keys & ~own)
+                self.square(bool(modifiers & int(qt.ShiftModifier)) and not held)
+                self.switch(held)
+            elif event.key() == int(qt.Key_Shift):
+                self.square(down and not (modifiers & keys))
             return False
         if kind == ev.ContextMenu:
             return self.tracking.released
@@ -86,14 +94,24 @@ class Hold:
         applies = self.down = held and self.applies()
         if applies != self.tracking.released:
             self.tracking.released = applies
+        if kind == ev.MouseMove and self.tracking.at_click is not None:
+            # Remember missing key releases even for a repeated pixel. Only
+            # a new position should start the next leg of an accepted Path.
+            if not self.pressed and not int(event.buttons()) and self.tracking.fixed_path(event):
+                return True
+            self.tracking.at_click = self.clicked = None
+        down = kind in (ev.MouseButtonPress, ev.MouseButtonDblClick)
+        if down:
+            self.swapped = applies and event.button() == qt.RightButton and bool(modifiers & int(qt.MetaModifier))
+            # Only a left press reaches the native drawing tool, including the adapted Mac click.
+            if event.button() == qt.LeftButton or self.swapped:
+                self.tracking.at_click = self.tracking.click_site(event)
+                self.clicked = None
         # The release belongs to its press, also when that one has ended the move.
         if not applies and not self.pressed:
             return False
         button, buttons = event.button(), int(event.buttons())
         left, right = int(qt.LeftButton), int(qt.RightButton)
-        down = kind in (ev.MouseButtonPress, ev.MouseButtonDblClick)
-        if down:
-            self.swapped = button == qt.RightButton and bool(modifiers & int(qt.MetaModifier))
         if self.swapped:
             if button == qt.RightButton:
                 button = qt.LeftButton
@@ -101,7 +119,6 @@ class Hold:
                 buttons = buttons & ~right | left
         if down:
             self.pressed = True
-            self.clicked = self.tracking.pointer and self.tracking.pointer.dup()
         elif kind == ev.MouseButtonRelease:
             self.pressed = self.swapped = False
         before = self.refusals()
@@ -115,6 +132,9 @@ class Hold:
                                           _flags(qt.NoModifier, rest, modifiers)))
         if self.refusals() != before:
             self.clicked = None
+        elif down and button == qt.LeftButton and self.tracking.at_click:
+            # Without a preceding mouse move only the native press has the new pointer.
+            self.clicked = self.tracking.pointer and self.tracking.pointer.dup()
         return True
 
     def square(self, on):
@@ -141,5 +161,5 @@ class Hold:
             tracking.released = on
             tracking.panel.clear(tracking.marks)
             # The point that was just clicked stays the end of the drawing until the mouse moves.
-            if on or self.clicked is None or self.clicked != tracking.pointer:
+            if not tracking.fixed_path() and (on or self.clicked is None or self.clicked != tracking.pointer):
                 tracking.refresh()

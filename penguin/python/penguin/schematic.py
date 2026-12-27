@@ -234,7 +234,12 @@ def validate_reference(project):
 
 def read(path):
     """Netlist the saved hierarchy using the PDK shell's Xschem and Tcl API."""
-    project = _read(Path(path).expanduser().resolve(strict=True), {}, set(), {})
+    return programs.finish(reading(path))
+
+
+def reading(path):
+    """The same export, yielding at each invocation of Xschem, including those for child sheets."""
+    project = yield from _read(Path(path).expanduser().resolve(strict=True), {}, set(), {})
     outside = spice.parse(project["spice"])[1]
     mark_globals(project, {n for line in outside if spice.is_global(line) for n in line.split()[1:]})
     _validate(project)
@@ -257,10 +262,9 @@ def _export(source):
     with tempfile.TemporaryDirectory(prefix="penguin-sch-") as wd:
         output = Path(wd) / "instances.tsv"
         env = programs.xschem_environment(PENGUIN_EXPORT=str(output), PENGUIN_TCL=str(_DIR / "export.tcl"))
-        result = subprocess.run(programs.xschem(source.parent, "-x", "-q", "-n", "-s", "-o", wd,
-                                                "--tcl", "set lvs_netlist 1",
-                                                "--command", "source $::env(PENGUIN_TCL)", str(source)),
-                                cwd=source.parent, env=env, capture_output=True, text=True, timeout=45)
+        command = programs.xschem(source.parent, "-x", "-q", "-n", "-s", "-o", wd,
+                                  "--tcl", "set lvs_netlist 1", "--command", "source $::env(PENGUIN_TCL)", str(source))
+        result = yield command, dict(cwd=source.parent, env=env, timeout=45)
         spice_file = Path(wd) / (source.stem + ".spice")
         if result.returncode or not output.is_file() or not spice_file.is_file():
             raise ValueError(f"Xschem failed ({result.returncode}) on {source.name}. "
@@ -286,7 +290,7 @@ def _read(source, cache, stack, overrides):
     if not _CELL.fullmatch(source.stem):
         raise ValueError(say(f"{source.name}: この名前だと LVS で比べられません。英数字と _ だけの名前に変えてください",
                              f"{source.name}: LVS cannot read this circuit name. Rename the file, with letters, digits and _"))
-    (text, data, header, symbols), contents = steady_export.run(source, lambda: _export(source))
+    (text, data, header, symbols), contents = yield from steady_export.run(source, lambda: _export(source))
     revision = contents[str(source)]
     reference = spice.Reference(text, source.stem, overrides)
     records = list(_records(data, symbols, reference.params))
@@ -300,7 +304,7 @@ def _read(source, cache, stack, overrides):
     for block in blocks:
         child = Path(block.pop("source")).resolve(strict=True)
         params = reference.parameters(block["name"])
-        block["project"] = _read(child, cache, stack | {source}, params)
+        block["project"] = yield from _read(child, cache, stack | {source}, params)
     project = {"version": 1, "source": str(source), "cell": reference.cell, "revision": revision,
                "pdk": TECH.name, "spice": reference.render(blocks), "warnings": [], "parameters": overrides,
                "symbols": symbols, "header_symbol": header, "blocks": blocks,
@@ -758,11 +762,14 @@ def _uid(name, index):
     return f"{_PREFIX}{name}:{index}"
 
 
-def instance_name(inst):
+def _bound_id(inst):
     uid = inst.property(_ID)
-    if isinstance(uid, str) and uid.startswith(_PREFIX):
-        return uid[len(_PREFIX):].rsplit(":", 1)[0]
-    return None
+    return uid if isinstance(uid, str) and uid.startswith(_PREFIX) else None
+
+
+def instance_name(inst):
+    uid = _bound_id(inst)
+    return uid[len(_PREFIX):].rsplit(":", 1)[0] if uid is not None else None
 
 
 def _devices(project):
@@ -779,13 +786,15 @@ def _active_instance_ids(project):
     return active
 
 
-def _instances(top, project):
+def _instances(top, project, *, unbound=None):
     active = _active_instance_ids(project)
     found = {}
     for inst in top.each_inst():
-        if instance_name(inst) is None:
+        uid = _bound_id(inst)
+        if uid is None:
+            if unbound is not None:
+                unbound.append(inst)
             continue
-        uid = inst.property(_ID)
         if uid not in active:
             raise ValueError(f"{uid}: removed from schematic. Review and remove or rebind the old instance first.")
         if uid in found or inst.is_regular_array():
@@ -1088,11 +1097,12 @@ def _anchors(top, project, fixed_labels):
     result = []
     ly = top.layout()
     index = ly.find_layer(*_M1)
-    local, checked = {}, set()
+    local, plain, checked = {}, {}, set()
     for uid, d, label in _devices(project):
         inst = instances.get(uid)
         if inst is None or index is None:
             raise ValueError(f"{label}: missing or mismatched layout binding")
+        trans = inst.cplx_trans
         marked = not fixed and device_edit.changed(inst)
         if not fixed:
             if static_bind.marked(inst):
@@ -1105,15 +1115,17 @@ def _anchors(top, project, fixed_labels):
                     if not matches_plain(inst.cell, d):
                         raise ValueError(f"{label}: missing or mismatched layout binding")
                     checked.add(key)
-                metal = {}
-                for terminal, (layer, point) in process.plain_points(d, ly.dbu).items():
+                # Only the nominal terminal locations are shared. A marked
+                # instance still needs its own check of the remaining metal.
+                if key not in plain:
+                    plain[key] = process.plain_points(d, ly.dbu)
+                metal = _masks(inst.cell) if marked else None
+                for terminal, (layer, point) in plain[key].items():
                     if marked and terminal != "BG":
-                        if layer not in metal:
-                            metal[layer] = _masks(inst.cell).get(layer, pya.Region())
-                        if not any(poly.inside(point) for poly in metal[layer].each()):
+                        if layer not in metal or not any(poly.inside(point) for poly in metal[layer].each()):
                             continue  # The user changed this device. Wires keep the terminals left.
                     formal = terminal.split("[", 1)[0]
-                    result.append((d["pins"][formal], layer, inst.cplx_trans * point, label + "." + terminal,
+                    result.append((d["pins"][formal], layer, trans * point, label + "." + terminal,
                                    _other_net(d, formal)))
                 continue
             elif inst.cell.name != process.wrapper_name(d):
@@ -1135,7 +1147,7 @@ def _anchors(top, project, fixed_labels):
         for terminal, point in terminals.items():
             formal = terminal.split("[", 1)[0]
             # A person has confirmed which side of a drawn device is which.
-            result.append((d["pins"][formal], process.PORT_LAYER, inst.cplx_trans * point, label + "." + terminal,
+            result.append((d["pins"][formal], process.PORT_LAYER, trans * point, label + "." + terminal,
                            "" if uid in extracted else _other_net(d, formal)))
     child_terms = {}
     for block in project.get("blocks", []):
@@ -1146,8 +1158,9 @@ def _anchors(top, project, fixed_labels):
             raise ValueError(f"{name}: missing or mismatched block binding")
         if inst.cell_index not in child_terms:
             child_terms[inst.cell_index] = _anchors(inst.cell, child, None)
+        trans = inst.cplx_trans
         for net, layer, point, label, other in child_terms[inst.cell_index]:
             net, other = _parent_net(block, net), other and _parent_net(block, other)
-            result.append((net, layer, inst.cplx_trans * point, name + "/" + label, "" if other == net else other))
+            result.append((net, layer, trans * point, name + "/" + label, "" if other == net else other))
     result.extend(_port_anchors(labels, project))
     return result

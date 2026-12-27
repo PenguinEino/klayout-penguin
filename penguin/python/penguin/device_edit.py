@@ -83,6 +83,7 @@ class Bodies:
         self._masks, self._placed, self._sum, self._kept = {}, [], {}, {}
         self._unbound = []  # (key, place) of instances that stand for nothing in the schematic
         self.keys, self.marked = {}, set()  # by label
+        self._poses = {}
         self._visit(top, project, "", pya.ICplxTrans())
 
     def _copy(self, cell):
@@ -102,7 +103,8 @@ class Bodies:
         return key
 
     def _visit(self, cell, spec, prefix, trans):
-        bound = schematic._instances(cell, spec)
+        unbound = []
+        bound = schematic._instances(cell, spec, unbound=unbound)
         for uid, _, label in schematic._devices(spec):
             if uid not in bound:
                 continue
@@ -110,6 +112,7 @@ class Bodies:
             key = self._copy(inst.cell)
             place = trans * inst.cplx_trans
             self.keys[prefix + label] = cell.name, uid
+            self._poses[prefix + label] = key, place
             if changed(inst):
                 self.marked.add(prefix + label)
             self._placed.append((prefix + label, key, place, place * self._masks[key][1]))
@@ -118,14 +121,30 @@ class Bodies:
             if uid in bound:
                 inst = bound[uid]
                 self._visit(inst.cell, block["project"], prefix + block["name"] + "/", trans * inst.cplx_trans)
-        known = set(bound.values())
-        for inst in cell.each_inst():
-            if inst not in known and self._masks[self._copy(inst.cell)][0]:
+        for inst in unbound:
+            if self._masks[self._copy(inst.cell)][0]:
                 self._unbound += [(inst.cell_index, trans * t) for t in inst.cell_inst.each_cplx_trans()]
 
     def body(self, entry):
         _, key, place, _ = entry
         return {k: region.transformed(place) for k, region in self._masks[key][0].items()}
+
+    def at_terminals(self, anchors, polygon):
+        """The same island after a rigid move must still belong to every one of its original pins."""
+        sites = []
+        for pin in sorted(anchors, key=lambda a: (a.label, a.net)):
+            name = pin.label.rpartition(".")[0]
+            if name not in self._poses or name in self.marked:
+                return None
+            cell, pose = self._poses[name]
+            if pose.mag != 1 or pose.angle % 90:
+                return None
+            # Extraction orders holes in layout coordinates. A quarter turn
+            # can reverse that order, so sort the copy in device coordinates.
+            local = polygon.transformed(pose.inverted())
+            local.sort_holes()
+            sites.append((pin.label, pin.net, self.keys[name], cell, local))
+        return tuple(sites)
 
     def changed(self, layer, delta):
         """Labels of the unmarked devices that this difference on one layer changes."""
@@ -195,6 +214,13 @@ def _joined(bodies, changes, marked=()):
 def faults(bodies, layer, delta):
     """Name the devices of the schematic that a drawing would change."""
     return [] if bodies is None or delta.is_empty() else _joined(bodies, [(layer, delta)])
+
+
+def adding(work, layer, region):
+    """Only new metal can change a bound device. Without one there is no area to compare."""
+    if work.bodies is None:
+        return []
+    return faults(work.bodies, layer, region - work.layers[layer])
 
 
 def since(previous, current, layers):
@@ -299,9 +325,8 @@ def check(work, layer, region, drc):
     """Judge a drawing on a device layer like the official deck."""
     if not region.strange_polygon_check().is_empty():
         return [Violation("INVALID", "Self-intersecting polygon", layer, region.bbox())], ""
-    added = region - work.layers[layer]
     scope = work.process.scope_fault(layer, work.layers[layer] + region)
-    found = ([scope] if scope else []) + faults(work.bodies, layer, added)
+    found = ([scope] if scope else []) + adding(work, layer, region)
     found += work.device_shorts(layer, region)
     if drc:
         found += pending(work, layer, work.local_drc({layer: region}))

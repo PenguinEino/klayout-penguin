@@ -51,6 +51,16 @@ public:
   // until this event reports whether the replay was retained.
   static tl::event<bool> *history_result_event (db::Manager *manager);
 
+  // An initially clean layout may recover its save state after reversal.
+  // Compare against the last successful save, or the pre-edit snapshot
+  // when there was none. A null baseline means the result is uncertain.
+  static tl::event<const Layout *> *rollback_event (const Layout &layout, bool saved = false);
+
+  // During Undo/Redo, including direct Manager calls. Fires only after an
+  // accepted step is complete, when observers may inspect the final layout.
+  // There is no such event during rollback of an open transaction.
+  static tl::Event *history_applied_event (db::Manager *manager);
+
   // A transaction is about to begin while another one is still open, which
   // commits the open one. Its owner can cancel it here instead.
   static tl::event<db::Manager *> &transaction_interrupted_event ();

@@ -4,12 +4,15 @@
 A package (penguin/package) brings its own KLayout and names it in PENGUIN_KLAYOUT, see
 src/klayout_main/klayout_main/penguinPackage.h. In the Nix shell both come from the PATH.
 """
+from contextlib import closing
 import os
 from pathlib import Path
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import time
 
 from .wording import say
 
@@ -67,3 +70,52 @@ def stop_group(process):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         os.killpg(process.pid, signal.SIGKILL)
+
+
+def stop_child(child):
+    """Signal only the group of this still unreaped child, even during a late cancellation."""
+    if child.returncode is None:
+        try:
+            stop_group(child)
+        except (ProcessLookupError, PermissionError):
+            # Not a group leader, or a group Darwin is still reaping.
+            if child.poll() is None:
+                child.kill()
+
+
+def finish(steps):
+    """Run the commands requested by an export or version probe synchronously."""
+    result = None
+    with closing(steps):
+        while True:
+            try:
+                command, options = steps.send(result)
+            except StopIteration as done:
+                return done.value
+            result = subprocess.run(command, capture_output=True, text=True, **options)
+
+
+def pending(steps):
+    """The same commands from the dock. Yield each child and deadline, resume only after poll() sees its exit.
+
+    Files, unlike pipes, cannot fill up while the dock is away. Closing the
+    iterator cancels an unfinished child and unwinds all export directories.
+    """
+    result = None
+    with closing(steps):
+        while True:
+            try:
+                command, options = steps.send(result)
+            except StopIteration:
+                return
+            timeout = options.pop("timeout")
+            with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+                child = subprocess.Popen(command, stdout=out, stderr=err, start_new_session=True, **options)
+                try:
+                    yield child, time.monotonic() + timeout
+                    out.seek(0)
+                    err.seek(0)
+                    result = subprocess.CompletedProcess(command, child.returncode, out.read(), err.read())
+                finally:
+                    stop_child(child)
+                    child.wait()

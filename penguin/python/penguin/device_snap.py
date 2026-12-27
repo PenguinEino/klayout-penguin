@@ -36,6 +36,13 @@ def unit(inst):
     return Unit(inst.cell_index, inst.prop_id, str(inst.cell_inst), inst.cell_inst.dup())
 
 
+def selection_key(ed, units, shapes):
+    """The selection and the view of its stationary surroundings."""
+    # An Instance placement already supplies a matched extraction as its scope.
+    generation = getattr(ed, "geometry_generation", None)
+    return ed.revision, ed.base, generation, tuple(u[:3] for u in units), tuple(shapes), str(ed.view.box())
+
+
 class Limit(NamedTuple):
     """One rule between a moved polygon and one that stays, as sets of displacements."""
     touch: list  # Boxes and polygons where the two meet, or None if the moved one belongs inside of the other.
@@ -106,7 +113,7 @@ class Devices:
 
     def _read(self, ed, units, shapes):
         """The selection itself, by layer."""
-        key = ed.revision, ed.base, tuple(u[:3] for u in units), tuple(shapes), str(ed.view.box())
+        key = selection_key(ed, units, shapes)
         if key == self.key:
             return
         self.key, self.tile = key, None

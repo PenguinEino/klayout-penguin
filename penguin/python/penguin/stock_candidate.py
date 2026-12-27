@@ -357,6 +357,8 @@ def assess(ed, moves, shapes, edits, ownership, *, final=False, matched=None, ne
     drc = ed.stops_drawing if final else ed.mode != "Post Edit"
     try:
         current = ed.read(top, before=before)
+        if moved and drc and not (final or ed.parent or shapes or wires):
+            current.process.preview_move(before.process)
         if wires:
             wires.mark(current)
         issues = [] if current.same_inputs(before) else current.violations_since(

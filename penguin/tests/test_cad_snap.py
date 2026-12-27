@@ -363,6 +363,87 @@ class CadSnap(unittest.TestCase):
         self.assertNotIn("Center M1", panel.status.text)
         self.assertIsNone(panel.tracking.selected)
 
+    def test_hide_drawing_layer(self):
+        """The layer observer is already active. Do not rebuild a cleared centre from physical metal."""
+        self.start({"A": PAD, "B": FAR})
+        self.mode("path")
+        panel.tick()
+        self.hover(P(-5000, -7000))
+        self.assertIn("Center M1", panel.status.text)
+        for visible in (False, True):
+            self.view.current_layer.current().visible = visible
+            gui.settle()
+            panel.tick()
+            hooks.start.follow()
+            self.assertEqual(bool(hooks.guides), visible)
+            self.assertEqual(bool(hooks.start.marks), visible)
+            self.assertEqual("Center M1" in panel.status.text, visible)
+            self.assertEqual(self.state(), self.original)
+
+    def restore_drawing_layer(self, redo, held):
+        """The guide, T and the first click agree after a history step at a resting pointer."""
+        self.start({"A": PAD, "B": FAR})
+        self.mode("path")
+        panel.tick()
+        self.hover(P(-5200, -7200))
+        tracking = panel.tracking
+        self.assertIn("Center M1", panel.status.text)
+        if held:
+            self.key(pya.Qt.Key_T)
+            self.assertIsNotNone(tracking.reference)
+
+        def command(action, visible):
+            window.call_menu(action)
+            gui.settle()
+            panel.tick()
+            hooks._tick()
+            self.assertEqual(self.view.current_layer.current().visible, visible)
+            self.assertEqual(bool(hooks.start.marks), visible)
+            self.assertEqual(bool(hooks.guides), visible)
+            self.assertEqual("Center M1" in panel.status.text, visible)
+            self.assertEqual(bool(tracking.selected), visible)
+            event = pya.QKeyEvent(pya.QEvent.ShortcutOverride, int(pya.Qt.Key_T), pya.Qt.NoModifier)
+            self.assertEqual(tracking.handle(self.canvas, event), visible)
+            self.assertIsNone(tracking.reference)
+            self.assertEqual(self.state(), self.original)
+
+        command("cm_lv_toggle_visibility", False)
+        if redo:
+            command("cm_lv_toggle_visibility", True)
+            command("cm_undo", False)
+        during = []
+
+        def nested(*_):
+            # A nested event loop may run the queued layer callback before
+            # the history guard has checked the result or invalidated its base.
+            gui.settle()
+            panel.tick()
+            tracking.check()
+            hooks._tick()  # Include the width timer before Undo has finished.
+            during.append((self.view.is_replaying(), bool(hooks.guides), bool(tracking.selected)))
+
+        self.view.on_layer_list_changed += nested
+        try:
+            command("cm_redo" if redo else "cm_undo", True)
+        finally:
+            self.view.on_layer_list_changed -= nested
+        self.assertIn((True, False, False), during)
+        self.assertFalse(any(guides or choice for replay, guides, choice in during if replay))
+        self.assertFalse(self.view.is_replaying())
+        self.guide_at(P(-5000, -7000), 1000)
+        self.mouse(-5.2, -7.2, motion=False)
+        self.assertEqual(hooks.area.points[0], P(-5000, -7000))
+        self.mouse(-5, 9, double=True)
+        self.assertEqual(list(self.added().path.each_point())[0], P(-5000, -7000))
+        self.legal()
+        self.undo_redo()
+
+    def test_undo_drawing_layer(self):
+        self.restore_drawing_layer(redo=False, held=True)
+
+    def test_redo_drawing_layer(self):
+        self.restore_drawing_layer(redo=True, held=False)
+
     def test_path_width_guide_before_first_click(self):
         self.start({"A": PAD, "B": FAR})
         self.mode("path")

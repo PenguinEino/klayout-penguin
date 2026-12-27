@@ -665,7 +665,9 @@ def _paint_gaps(ed, markers, found):
 
 def _stop(ed, markers, zone, a, b, width):
     """What holds the end b of a wire from a, if it is the border of the area that no wire can enter."""
-    if zone is None or zone.hits(b):
+    while zone and zone.hits(b):
+        zone = getattr(zone, "area", None)  # The gap around metal of its own net does not hold the wire.
+    if zone is None:
         return False
     way, best = b - a, None
     for s in zone.borders.each_touching(pya.Box(b, b).enlarged(zone.grid)):

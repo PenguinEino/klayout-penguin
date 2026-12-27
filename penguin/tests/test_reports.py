@@ -54,6 +54,12 @@ def check(folder):
     settle()
     dlg = dock.findings
     assert dlg.dialog.isVisible(), dock.status.text
+    # Refreshing the local rows of the same layout must keep the official result.
+    verdict = dock.results.text
+    ed.refresh()
+    dock.tick()
+    assert dock.report is report and dlg.report is report and dock.results.text == verdict
+    assert dock.listed == ed.issues + ed.notices
     widths = [f for f in dlg.rows if f.code == "M1.W1"]
     assert len(widths) == report["drc_count"]
     branch = next(f for f in widths if f.net == "A" and f.box.top == 28000)
@@ -139,6 +145,13 @@ def check(folder):
         top.shapes(cv.layout().layer(250, 0)).insert(pya.Box(0, 0, 2000, 2000))
     assert verify.revision(top) != report["layout_sha256"]
     refused(dlg.locate)
+    report = rerun()
+    with ed.change("edit before a local refresh"):
+        top.shapes(cv.layout().layer(250, 0)).insert(pya.Box(3000, 0, 5000, 2000))
+    ed.refresh()
+    assert not ed.dirty and verify.revision(top) != report["layout_sha256"]
+    dock.tick()
+    assert dock.report is None and dlg.report is None
     print("Report revision guards · schematic, report file, editor and layout changes PASS", flush=True)
 
 
@@ -166,6 +179,33 @@ def repeated_child(folder):
     print("LVS · repeated child terminals and transformed geometry PASS", flush=True)
 
 
+def repeated_marker(folder):
+    """A synthetic report on a generated cell. Show both markers at every array element."""
+    ly = pya.Layout()
+    ly.dbu = .001
+    top, child = ly.create_cell("ARRAY"), ly.create_cell("UNIT")
+    cols, rows, step = 17, 15, 12000
+    child.shapes(ly.layer(*schematic._M1)).insert(pya.Box(0, 0, 500, 5000))
+    top.insert(pya.CellInstArray(child.cell_index(), pya.Trans(), pya.Vector(step, 0),
+                                pya.Vector(0, step), cols, rows))
+    db = pya.ReportDatabase("DRC")
+    cell, category = db.create_cell(child.name), db.create_category("M1.W1: narrow")
+    for y in (1, 3):
+        db.create_item(cell, category).add_value(pya.DBox(0, y, .5, y + 1))
+    path = str(Path(folder) / "repeated.lyrdb")
+    db.save(path)
+    ed = SimpleNamespace(top=top, project=None, dbu=ly.dbu, dirty=True)
+    report = dict(drc_count=2, drc_report=path, input_sha256={}, lvs_match=None)
+    found = list(reports.findings(ed, report))
+    assert len(found) == rows * cols * 2
+    for number, y in enumerate((1000, 3000)):
+        expected = {pya.Box(i*step, j*step + y, i*step + 500, j*step + y + 1000)
+                    for i in range(cols) for j in range(rows)}
+        assert {f.box for f in found if f.items == {number}} == expected
+    print("DRC · two synthetic markers at all 255 generated placements PASS", flush=True)
+
+
 with tempfile.TemporaryDirectory(prefix="penguin-findings-") as folder:
+    repeated_marker(folder)
     check(folder)
     repeated_child(folder)

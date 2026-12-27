@@ -13,6 +13,7 @@ from penguin import editor, paste_ghost, schematic, stock_draw, streams, ui, ver
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import draw
+from real_keys import press
 from test_move_veto import MoveVeto, Witness, gui, hooks, window, B, P, examples, StockHierarchy
 from test_selection_preflight import Selection
 
@@ -1465,6 +1466,99 @@ class Paste(unittest.TestCase):
         self.assertFalse(window.manager().has_undo())
         self.command("cm_redo")
         self.assertEqual(verify.revision(self.top), after)
+
+    def test_cancel_listener_child_paste(self):
+        self.cancel_from_listener(direct=False)
+
+    def test_cancel_listener_deferred_paste(self):
+        self.cancel_from_listener(direct=True)
+
+    def cancel_from_listener(self, direct):
+        """Cancel a second paste inside the first command's completion callback."""
+        self.wire_paste(direct=direct, immediate=True)
+        self.view.transaction("Previously undone")
+        layer = self.top.layout().find_layer(*editor.LAYERS["M1"])
+        self.top.shapes(layer).insert(B(-3000, -10000, 3000, -8000))
+        self.view.commit()
+        legal = verify.revision(self.top)
+        self.assertNotEqual(legal, self.before)
+        self.command("cm_undo")
+        self.assertEqual(verify.revision(self.top), self.before)
+        seen = []
+
+        class PasteAgain(pya.EditorHooks):
+            def cancelled(check, mode):
+                seen.append(mode)
+                if len(seen) != 1:
+                    return
+                window.call_menu("cm_paste_interactive")
+                self.mouse(0, 12, click=False)
+                seen.append((self.view.mode_name(), self.view.is_transacting(),
+                             verify.revision(self.top) == self.before))
+                window.cm_cancel()
+                seen.append((self.view.mode_name(), self.view.is_transacting()))
+
+        PasteAgain().register("test.paste.cancel")
+        self.addCleanup(pya.EditorHooks().register, "test.paste.cancel")
+        self.command("cm_cancel")
+        self.assertEqual(seen, ["select", ("move", not direct, direct), ("select", False)])
+        self.assertFalse(self.view.has_selection())
+        self.mouse(0, 12)
+        self.assertEqual(verify.revision(self.top), self.before)
+        self.assertFalse(window.manager().has_undo())
+        self.assertTrue(window.manager().has_redo())
+        self.command("cm_redo")
+        self.assertEqual(verify.revision(self.top), legal)
+        self.command("cm_undo")
+        self.assertEqual(verify.revision(self.top), self.before)
+
+    def test_child_layer_change(self):
+        """A layer notification while holding a copy must still allow the transaction to end."""
+        for action in ("place", "short", "lost guard", "cancel"):
+            with self.subTest(action=action):
+                self.wire_paste(center=True)
+                y = 0 if action == "short" else 12
+                self.mouse(0, y, click=False)
+                co = next(n for n in self.view.each_layer()
+                          if (n.source_layer, n.source_datatype) == editor.LAYERS["CO"])
+                self.assertTrue(co.visible)
+                co.visible = False
+                self.assertTrue(self.view.is_transacting())
+                if action == "lost guard":
+                    self.ed.guard.detach()
+                if action == "cancel":
+                    # Offscreen Qt may still send Esc to a hidden schematic review.
+                    # Never take focus away from an open dialog, or cancel by other means.
+                    self.assertIsNone(gui.app.activeModalWidget())
+                    self.assertIsNone(gui.app.activePopupWidget())
+                    self.assertFalse([w.windowTitle for w in gui.app.topLevelWidgets()
+                                      if w.isVisible() and isinstance(w, pya.QDialog_Native)])
+                    active = gui.app.activeWindow
+                    if active is None or not active.isVisible():
+                        window.activateWindow()
+                        gui.settle()
+                    self.assertEqual(gui.app.activeWindow, window)
+                    self.assertTrue(self.canvas.hasFocus())
+                    self.assertTrue(self.view.is_transacting())
+                    press(pya.Qt.Key_Escape)
+                else:
+                    self.mouse(0, y, motion=False)
+                self.assertFalse(self.view.is_transacting())
+                if action == "place":
+                    self.assertEqual((self.witness.starts, self.witness.checks), (1, 1))
+                    self.assertEqual(self.view.object_selection[0].shape.bbox(), B(-12000, 11000, 12000, 13000))
+                    after = verify.revision(self.top)
+                    self.command("cm_undo")
+                    self.assertEqual(verify.revision(self.top), self.before)
+                    self.command("cm_redo")
+                    self.assertEqual(verify.revision(self.top), after)
+                else:
+                    if action == "short":
+                        self.assertIn("Short: A, B", self.ed.rejected)
+                    self.assertEqual(verify.revision(self.top), self.before)
+                    self.assertFalse(self.view.has_selection())
+                    self.assertFalse(window.manager().has_undo() or window.manager().has_redo())
+            self.doCleanups()
 
     def test_replaced_guard_at_commit(self):
         self.fixture()

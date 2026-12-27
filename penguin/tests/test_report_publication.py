@@ -10,6 +10,7 @@ from penguin import ui, verify
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import channels
 import shards
+from verification_steps import launched
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xschem"))
 import examples
 
@@ -32,7 +33,7 @@ active = win.current_view_index
 
 def completed_job():
     dock.run_verify(root)
-    job = dock.job
+    job = launched(dock)
     assert job.process.wait(timeout=90) == 0
     dock.check_job()
     assert job.stage == 1 and job.process.wait(timeout=90) == 0

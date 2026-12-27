@@ -20,14 +20,14 @@ def _digests(paths):
 
 
 def run(source, export):
-    """(result, {file: hash}) of export() -> (result, files), with the same contents before and after it.
+    """(result, {file: hash}) of an export, with the same contents before and after it.
 
     A sheet that is new to this process is exported twice, because its files are not known beforehand.
     """
     source = str(Path(source).resolve())
     for _ in range(4):
         before = _digests(_files.get(source, (source,)))
-        result, files = export()
+        result, files = yield from export()
         after = _digests({source, *files})
         _files[source] = tuple(after)
         if after == before:

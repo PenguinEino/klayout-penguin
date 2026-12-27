@@ -2090,7 +2090,7 @@ inst_bbox (const db::CplxTrans &tr, lay::LayoutViewBase *view, int cv_index, con
 
   if (visible_only) {
     for (lay::LayerPropertiesConstIterator l = view->begin_layers (); ! l.at_end (); ++l) {
-      if (l->cellview_index () == cv_index && l->visible (true)) {
+      if (l->cellview_index () == cv_index && view->is_layer_visible (*l)) {
         db::box_convert<db::CellInst> bc (layout, l->layer_index ());
         box += tr * inst_element.bbox (bc);
       }

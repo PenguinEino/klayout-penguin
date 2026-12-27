@@ -733,6 +733,18 @@ public:
 
   PartialShapeFinder (bool point_mode, bool top_level_sel, db::ShapeIterator::flags_type flags);
 
+  bool find (lay::LayoutViewBase *view, const db::DBox &region)
+  {
+    // The cell-local search box is rounded to integer database units.
+    // Retain the original pointer for the half-pixel test at high zoom.
+    m_pointer = view->viewport ().trans () * region.center ();
+    lay::ShapeFinder::find (view, region);
+    if (m_complete && m_founds.empty ()) {
+      m_founds.swap (m_last_pixel);
+    }
+    return ! m_founds.empty ();
+  }
+
   iterator begin () const
   {
     return m_founds.begin ();
@@ -744,9 +756,25 @@ public:
   }
 
 private:
+  void checkpoint () override
+  {
+    try {
+      lay::ShapeFinder::checkpoint ();
+    } catch (const StopException &) {
+      // ShapeFinder catches this per scan. A later scan cannot establish
+      // that the unvisited cells contained no direct hit.
+      m_complete = false;
+      throw;
+    }
+  }
+
   virtual void visit_cell (const db::Cell &cell, const db::Box &hit_box, const db::Box &scan_box, const db::DCplxTrans &vp, const db::ICplxTrans &t, int level);
 
   founds_vector_type m_founds;
+  founds_vector_type m_last_pixel;
+  db::DPoint m_pointer;
+  double m_pixel_gap = 0.5;
+  bool m_complete = true;
 };
 
 // -------------------------------------------------------------
@@ -859,7 +887,7 @@ PartialShapeFinder::visit_cell (const db::Cell &cell, const db::Box &hit_box, co
               edges.push_back (EdgeWithIndex (db::Edge (tp, tp), 0, 0, 0));
             }
 
-          } else if (shape->is_text ()) {
+          } else if (shape->is_text () && view ()->text_visible ()) {
 
             db::Point tp (shape->text_trans () * db::Point ());
 
@@ -898,9 +926,17 @@ PartialShapeFinder::visit_cell (const db::Cell &cell, const db::Box &hit_box, co
 
   } else {
 
+    // ShapeFinder scans text boxes separately over the visible area.
+    // Their origins may be well outside the catch radius.
+    if (flags () == db::ShapeIterator::Texts && ! view ()->text_visible ()) {
+      return;
+    }
+    const bool text_boxes = flags () == db::ShapeIterator::Texts && text_info () && ! text_info ()->point_mode ();
+    const db::DPoint pointer = text_boxes ? vp.inverted () * m_pointer : db::DPoint ();
+
     for (std::vector<unsigned int>::const_iterator l = layers ().begin (); l != layers ().end (); ++l) {
 
-      if (layers ().size () == 1 || (layers ().size () > 1 && cell.bbox (*l).touches (hit_box))) {
+      if (layers ().size () == 1 || cell.bbox (*l).touches (scan_box)) {
 
         checkpoint ();
 
@@ -910,12 +946,14 @@ PartialShapeFinder::visit_cell (const db::Cell &cell, const db::Box &hit_box, co
         //  two passes - one with points, second with edges
 
         bool any = false;
-        for (int pass = 0; pass < 2 && ! any; ++pass) {
+        const int passes = text_boxes ? 1 : 2;
+        for (int pass = 0; pass < passes && ! any; ++pass) {
 
           db::ShapeIterator shape = shapes.begin_touching (scan_box, flags (), prop_sel (), inv_prop_sel ());
           while (! shape.at_end ()) {
 
             bool match = false;
+            bool last_pixel = false;
             double d = std::numeric_limits<double>::max ();
 
             edge_sel.clear ();
@@ -1021,21 +1059,33 @@ PartialShapeFinder::visit_cell (const db::Cell &cell, const db::Box &hit_box, co
                 match = true;
               }
 
-            } else if (shape->is_text ()) {
+            } else if (shape->is_text () && view ()->text_visible ()) {
 
               db::Point tp (shape->text_trans () * db::Point ());
 
-              if (text_info () && ! text_info ()->point_mode ()) {
+              if (text_boxes) {
 
                 db::CplxTrans t_dbu = db::CplxTrans (layout ().dbu ()) * t;
                 db::Text text;
                 shape->text (text);
-                db::Box tb (t_dbu.inverted () * text_info ()->bbox (t_dbu * text, vp));
-                if (tb.contains (hit_box.center ())) {
+                db::DBox box = text_info ()->bbox (t_dbu * text, vp);
+                match = box.contains (pointer);
+                if (! match && m_complete && m_founds.empty ()) {
+                  // Keep the nearest box touching the mouse pixel as a fallback.
+                  // It must not lower the distance limit for any ordinary hit,
+                  // even on another layer or in a different cell.
+                  double dx = std::max (box.left () - pointer.x (), pointer.x () - box.right ());
+                  double dy = std::max (box.bottom () - pointer.y (), pointer.y () - box.top ());
+                  double gap = std::max (dx, dy) * vp.mag ();
+                  if (gap <= m_pixel_gap) {
+                    m_pixel_gap = gap;
+                    last_pixel = true;
+                  }
+                }
+                if (match || last_pixel) {
                   d = tp.distance (hit_box.center ());
                   edge_sel.clear ();
                   edge_sel.push_back (EdgeWithIndex (db::Edge (tp, tp), 0, 0, 0));
-                  match = true;
                 }
 
               } else {
@@ -1051,14 +1101,15 @@ PartialShapeFinder::visit_cell (const db::Cell &cell, const db::Box &hit_box, co
 
             }
 
-            if (match && closer (d)) {
+            if (last_pixel || (match && closer (d))) {
 
               //  in point mode just store that found that has the least "distance"
-              if (m_founds.empty ()) {
-                m_founds.push_back (founds_vector_type::value_type ());
+              founds_vector_type &found = last_pixel ? m_last_pixel : m_founds;
+              if (found.empty ()) {
+                found.push_back (founds_vector_type::value_type ());
               }
 
-              lay::ObjectInstPath &inst_path = m_founds.back ().first;
+              lay::ObjectInstPath &inst_path = found.back ().first;
 
               inst_path.set_cv_index (cv_index ());
               inst_path.set_topcell (topcell ());
@@ -1066,7 +1117,7 @@ PartialShapeFinder::visit_cell (const db::Cell &cell, const db::Box &hit_box, co
               inst_path.set_layer (*l);
               inst_path.set_shape (*shape);
 
-              m_founds.back ().second = edge_sel;
+              found.back ().second = edge_sel;
 
               any = true;
 

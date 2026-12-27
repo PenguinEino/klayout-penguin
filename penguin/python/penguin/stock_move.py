@@ -445,7 +445,7 @@ class MoveSession:
             return None
         self.deferred, self.parent_count = True, 0
         if self.local and not (self.instances or self.nested or ed.stale):
-            # Plain shapes snap as ever. For that a place only needs the same contacts. The click passes there too.
+            # A deferred snap still checks local contacts, widths and gaps in constrain().
             self.candidate = context, changes, []
             if adjusted and adjusted[:2] == (context, changes):
                 self.guides, self.comparison = adjusted[3:]
@@ -693,10 +693,17 @@ class MoveSession:
         kept, self.kept = self.kept, {}
         context, changes, faults = candidate
         self.pointer = changes
+        if context != self._context():
+            return zero
+        if self.deferred:
+            from . import shared_snap
+            if shared_snap.shorted(ed, changes):
+                return zero
+            faults = list(self._dimensions(changes))
         self.standing = {_same(f) for f in faults}
         faults = self._counted(faults, changes)
         layers = {key[0] for key in changes}
-        if context != self._context() or any(f.blocking for f in faults):
+        if any(f.blocking for f in faults):
             return zero
         # Round borders of the area are up to one step too far. A straight drag has exact
         # corrections for a corner and for several shapes, see _axial and _shared.
@@ -743,25 +750,24 @@ class MoveSession:
         for offset, trial, label, guides in options:
             if trial == changes and faults:
                 continue
-            if self.deferred:  # Nothing has looked at the place of the pointer either.
-                from . import shared_snap
-                if (shared_snap._contact_change(ed, changes, trial, [("Partial", pya.ICplxTrans())], join=not polygon)
-                        or not self._fits(trial)):
-                    continue
             if trial == changes:
                 self._keep(target, offset, guides)
                 self.exact, self.guides = label, guides
                 return zero
             if not self._clear(trial):
                 continue
-            if polygon and not self.deferred:
+            if polygon or self.deferred:
+                from . import shared_snap
                 reason = shared_snap._contact_change(
-                    ed, changes, trial, [("Partial", pya.ICplxTrans())], preserve=True)
+                    ed, changes, trial, [("Partial", pya.ICplxTrans())], preserve=polygon, join=not polygon)
                 if reason:
                     # On legal input this only describes the rejected trial.
                     if faults:
                         self.limits = self.exact = reason
                     continue
+            if self.deferred and not self._fits(trial):
+                continue
+            if polygon and not self.deferred:
                 value = trial[key]
                 if modified[0] == "simple_polygon":
                     value = pya.SimplePolygon(list(value.each_point_hull()))
@@ -789,15 +795,29 @@ class MoveSession:
                 self.limits = self.exact = "Snap requires one rectilinear edge with unchanged topology"
         return zero
 
-    def _place_units(self, target, grid):
+    def place_instance(self, instance, target, grid):
+        """One direct translation needs no trial at the unsnapped position."""
+        ed = self.ed
+        trans = instance.cplx_trans
+        if (self.copies or ed.parent or ed.dirty or not ed.project or ed.keep_connected and ed.keep_devices
+                or instance.is_regular_array() or trans.mag != 1 or trans.angle % 90
+                or not schematic.instance_name(instance)):
+            return pya.DVector()
+        ed.fresh()
+        if ed.dirty or self.binding != self._binding():
+            return pya.DVector()
+        return self._place_units(target, grid, (device_snap.unit(instance),))
+
+    def _place_units(self, target, grid, units=None):
         """Bring devices to a border or a line near the pointer. The place is not checked here, any may be used."""
         ed = self.ed.alone
         if not ed.protect or not ed.snaps or self.nested or ed.view.is_transacting() != self.copies:
             return pya.DVector()
         drag = target.to_itype(ed.dbu) - pya.Point()
-        key = drag, grid, ed.revision, str(ed.view.box())
+        units = self.units if units is None else units
+        key = drag, grid, device_snap.selection_key(ed, units, self.beside)
         if not self.placed or self.placed[0] != key:
-            self.placed = key, self.devices.place(ed, self.units, self.beside, drag, grid)
+            self.placed = key, self.devices.place(ed, units, self.beside, drag, grid)
         return (self.placed[1] - drag).to_dtype(ed.dbu)
 
     def passing(self):
@@ -988,7 +1008,7 @@ class MoveSession:
 
         def assess(trial, offset):
             if self.deferred:
-                return []  # The contacts are compared below.
+                return list(self._dimensions(trial))  # Contacts are compared separately.
             edits = {}
             for key, poly in trial.items():
                 original, applied, modified = self.edits[key]
@@ -1006,7 +1026,7 @@ class MoveSession:
             if not contact and not self._clear(trial):
                 contact = "Closer to the parent"
             issues = None if contact else assess(trial, offset)
-            if contact or issues or self.deferred and not self._fits(trial):
+            if contact or issues:
                 rejected.append((offset, trial, contact, issues))
                 return False
             return True
@@ -1131,21 +1151,37 @@ class MoveSession:
 
     def _fits(self, trial, wires=None):
         """Are width and spacing of metal met at this place? Quick, and enough while the whole check waits."""
-        ed = self.near
-        if not self._clear(trial):
-            return False
+        return self._clear(trial) and not any(self._dimensions(trial, wires))
+
+    def _dimensions(self, trial, wires=None):
+        """Local metal measurements for choosing the same repairs while a replay waits."""
+        ed, base = self.near, self.near.base
         if not ed.free or ed.parent:
-            return True
+            return
         for layer, metal, rest in self._metal(trial, wires):
-            rule, rest = ed.base.rules[layer], pya.Region(rest)
-            # What the selection brings along, and what is there without it, is no reason against this place.
-            known = {str(pair) for part in (metal, rest) for pair in part.merged().width_check(rule.width).each()}
-            known.update(str(pair) for part in (metal, rest) for pair in part.merged().space_check(rule.space).each())
-            both = (metal + rest).merged()
-            if any(str(pair) not in known for found in (both.width_check(rule.width), both.space_check(rule.space))
-                   for pair in found.each()):
-                return False
-        return True
+            rule = base.rules[layer]
+            space, distance = base.process.partial_spacing(layer)
+
+            def measurements(region):
+                for pair in region.width_check(rule.width).each():
+                    yield base.process.width_code(layer), "width", pair, rule.width
+                for pair in region.space_check(distance).each():
+                    yield space, "space", pair, distance
+                if layer in base.tech.wide:
+                    more = base.clearance(layer, True)
+                    gaps = region.space_check(more)
+                    if not gaps.is_empty():
+                        wide = base.process.wide_region(layer, region)
+                        for pair in gaps.each():
+                            if not wide.interacting(pya.Region(pair.polygon(0))).is_empty():
+                                yield layer + ".SW", "space", pair, more
+
+            metal, rest = metal.merged(), pya.Region(rest).merged()
+            # A defect already on either side does not depend on this place.
+            known = {(code, str(pair)) for part in (metal, rest) for code, _, pair, _ in measurements(part)}
+            for code, kind, pair, minimum in measurements((metal + rest).merged()):
+                if (code, str(pair)) not in known:
+                    yield base.process._gauge(code, layer, kind, pair, minimum * ed.dbu, spacing=kind == "space")
 
     def _clear(self, trial):
         """Does a snap to this place keep away from the parent that is outlined around a child?"""

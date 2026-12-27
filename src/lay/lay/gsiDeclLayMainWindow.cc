@@ -806,6 +806,14 @@ Class<lay::MainWindow> decl_MainWindow (QT_EXTERNAL_BASE (QMainWindow) "lay", "M
     "Before version 0.25 this event was based on the observer pattern obsolete now. The corresponding methods "
     "(add_new_view_observer/remove_new_view_observer) have been removed in 0.25.\n"
   ) +
+  gsi::event ("on_new_layout", &lay::MainWindow::new_layout_event, gsi::arg ("cellview"), gsi::arg ("cell_index"),
+    "@brief A layout was created with File/New Layout\n"
+    "@param cellview The new cellview\n"
+    "@param cell_index The index of its initial cell\n"
+    "\n"
+    "Fired after applying the dialog's initial view, including in an existing panel. "
+    "Loading a file and calling \\create_layout do not trigger this event.\n"
+  ) +
   gsi::event ("on_view_closed", &lay::MainWindow::view_closed_event, gsi::arg ("index"),
     "@brief An event indicating that a view was closed\n"
     "@param index The index of the view that was closed\n"

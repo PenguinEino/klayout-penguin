@@ -59,7 +59,8 @@ class Carried:
         self.swaps = any(a.other for _, _, a in self.pins)
         self.turns = {}  # The contacts of a pose -> the pieces of each net.
         self.trees = {}  # (net, pieces that stay) -> what _standing has found.
-        self.standing = {net: self._standing(net, self._nets(air_lines.Sets(), None)[net]) for net in self.nets}
+        at_rest = self._nets(air_lines.Sets(), None)
+        self.standing = {net: self._standing(net, at_rest[net]) for net in self.nets}
         self.apart = {}  # (pieces, changed ones) -> the same without these, for _apart.
         # Pieces without M1 and M2, and the device layers in the hand that change where a wire lands on them.
         self.bare = air_lines.Field(air_lines.parts_of(self.fixed, (
@@ -326,7 +327,8 @@ class Guides:
 
     def clear(self):
         self.panel.clear(self.markers)
-        self.key = self.carried = self.pose = None
+        self.key = self.carried = self.pose = self.plan = None
+        self.others = self.measured = None
         self.lines, self.text = [], ""
         self._restore()
 
@@ -349,6 +351,8 @@ class Guides:
     def _dim(self, nets):
         if self.taken is self.panel.flights:
             return
+        # A dock repaint can replace the stationary lines at an unchanged pose.
+        self.others = self.measured = None
         self.taken = self.panel.flights
         self.panel.emphasize(dim=True)
         for net, _, marker in self.taken:
@@ -356,7 +360,9 @@ class Guides:
                 marker._destroy()  # Redrawn at the pointer.
 
     def _carry(self, ed, moves, edits, rig=None):
-        key = ed.revision, id(ed.project), [(uid, str(m.source)) for uid, m in moves.items()], list(edits), id(rig)
+        # A schematic revision alone cannot identify the metal left behind.
+        sources = tuple((uid, m.index, m.prop_id, m.source) for uid, m in moves.items())
+        key = ed.base, ed.geometry_generation, ed.revision, id(ed.project), sources, tuple(edits), rig
         if key != self.key:
             self.clear()
             self.carried = Carried(ed, moves, edits, rig)
@@ -364,7 +370,7 @@ class Guides:
 
     def prepare(self, ed, moves, edits):
         """Read the layout before the first motion. Shows nothing."""
-        if moves and self.panel.lines_on.checked and ed is self.panel.ed:
+        if moves and self.panel.lines_on.checked and ed is self.panel.ed and not ed.stale:
             self._carry(ed, moves, edits)
 
     def update(self, ed, move):
@@ -384,18 +390,27 @@ class Guides:
         self._carry(ed, moves, edits, rig)
         pose, = poses
         self._dim(self.carried.nets)
-        if pose == self.pose:
-            return self.text
-        self.pose = pose
-        links = self.carried.links(
-            next(iter(moves.values())).applied, move.wires.plan if rig and move.wires else None)
-        self.lines = [(net, (p.x, p.y), (q.x, q.y), held) for net, (_, p, q, _, _), held in links]
-        ratsnest.show(self.markers, ed.view, [
-            (self.carried.shape(link).to_dtype(ed.dbu), ratsnest.ACTIVE if held else self.panel.level(net))
-            for net, link, held in links])
-        others = [(net, (e.x1, e.y1), (e.x2, e.y2)) for net, e, _ in self.taken if net not in self.carried.nets]
-        length = sum(sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) for _, a, b, _ in self.lines) * ed.dbu
-        count = crossings(self.lines, others)
-        self.text = "" if not self.lines or not self.panel.details.checked else wording.pick(
-            f"補助線 {length:.1f} µm · 交差 {count}", f"Flight lines {length:.1f} µm · {count} crossings")
+        plan = move.wires.plan if rig and move.wires else None
+        if pose != self.pose or plan is not self.plan:
+            self.pose, self.plan, self.measured = pose, plan, None
+            links = self.carried.links(next(iter(moves.values())).applied, plan)
+            self.lines = [(net, (p.x, p.y), (q.x, q.y), held) for net, (_, p, q, _, _), held in links]
+            ratsnest.show(self.markers, ed.view, [
+                (self.carried.shape(link).to_dtype(ed.dbu), ratsnest.ACTIVE if held else self.panel.level(net))
+                for net, link, held in links])
+        else:
+            for (net, _, _, held), marker in zip(self.lines, self.markers):
+                if not held:
+                    marker.level = self.panel.level(net)
+        self.text = self._details(ed.dbu) if self.lines and self.panel.details.checked else ""
         return self.text
+
+    def _details(self, dbu):
+        if self.others is None:
+            self.others = [(net, (e.x1, e.y1), (e.x2, e.y2))
+                           for net, e, _ in self.taken if net not in self.carried.nets]
+        if self.measured is None:
+            length = sum(sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) for _, a, b, _ in self.lines)
+            self.measured = length * dbu, crossings(self.lines, self.others)
+        length, count = self.measured
+        return wording.pick(f"補助線 {length:.1f} µm · 交差 {count}", f"Flight lines {length:.1f} µm · {count} crossings")

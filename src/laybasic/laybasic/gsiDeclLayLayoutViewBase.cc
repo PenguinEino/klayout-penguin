@@ -30,6 +30,7 @@
 #include "layDitherPattern.h"
 #include "layLineStyles.h"
 #include "layMarker.h"
+#include "dbEditGuard.h"
 #include "dbSaveLayoutOptions.h"
 #include "dbLayoutToNetlist.h"
 #include "dbLayoutVsSchematic.h"
@@ -175,6 +176,14 @@ static void clear_transactions (lay::LayoutViewBase *view)
 static bool transacting (lay::LayoutViewBase *view)
 {
   return view->manager ()->transacting ();
+}
+
+static bool replaying (lay::LayoutViewBase *view)
+{
+  // A guard inspects each endpoint inside a private transaction, with
+  // replaying () temporarily false. The history step is still undecided.
+  db::Manager *manager = view->manager ();
+  return manager && (manager->replaying () || db::EditGuard::history_applied_event (manager));
 }
 
 static db::DCplxTrans viewport_trans (const lay::LayoutViewBase *view)
@@ -986,6 +995,14 @@ LAYBASIC_PUBLIC Class<lay::LayoutViewBase> decl_LayoutViewBase (decl_Dispatcher,
     "@brief Gets the strength given to \\set_layer_focus or 0 if there is no focus\n"
     "\n"
     "This method has been introduced by KLayout Penguin.\n"
+  ) +
+  gsi::method ("is_layer_visible", &lay::LayoutViewBase::is_layer_visible, gsi::arg ("layer"),
+    "@brief True for layers visible through the layer tree and the current canvas focus. Dimmed layers are visible.\n"
+    "This method has been introduced by KLayout Penguin."
+  ) +
+  gsi::method ("visible_layer_indices", &lay::LayoutViewBase::visible_layer_indices, gsi::arg ("cv_index"),
+    "@brief Indices of the layout layers displayed in this cellview, including dimmed layers.\n"
+    "This method has been introduced by KLayout Penguin."
   ) +
   gsi::method ("zoom_in", static_cast<void (lay::LayoutViewBase::*) ()> (&lay::LayoutViewBase::zoom_in),
     "@brief Zooms in somewhat"
@@ -1845,6 +1862,9 @@ LAYBASIC_PUBLIC Class<lay::LayoutViewBase> decl_LayoutViewBase (decl_Dispatcher,
     "\n"
     "This event was introduced in version 0.30.5.\n"
   ) +
+  gsi::event ("on_hier_levels_changed", static_cast<tl::Event (lay::LayoutViewBase::*)> (&lay::LayoutViewBase::hier_levels_changed_event),
+    "@brief An event indicating that the displayed hierarchy levels have changed\n"
+  ) +
   gsi::event ("on_cell_visibility_changed", static_cast<tl::Event (lay::LayoutViewBase::*)> (&lay::LayoutViewBase::cell_visibility_changed_event),
     "@brief An event indicating that the visibility of one or more cells has changed\n"
     "\n"
@@ -2033,6 +2053,10 @@ LAYBASIC_PUBLIC Class<lay::LayoutViewBase> decl_LayoutViewBase (decl_Dispatcher,
     "See \\transaction for a detailed description of transactions. "
     "\n"
     "This method was introduced in version 0.16."
+  ) +
+  gsi::method_ext ("is_replaying?", &gsi::replaying,
+    "@brief Indicates whether the view's transaction manager is replaying changes.\n"
+    "This includes Undo, Redo, their guard checks and the reversal of a cancelled transaction."
   ) +
   gsi::method_ext ("cancel_transaction", &cancel_transaction, "@brief Rolls back the pending transaction.") +
   gsi::method_ext ("clear_transactions", &gsi::clear_transactions,

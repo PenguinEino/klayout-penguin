@@ -18,6 +18,7 @@ from penguin import dimension, editor, streams, strict_audit, ui, verify, wordin
 import channels
 import examples
 import result_rows
+from verification_steps import launched
 
 wording.language = "en"
 dock, win = ui.panel, ui.panel.window
@@ -105,6 +106,7 @@ class OneCheck(unittest.TestCase):
     def alone(self, name, other):
         """One deck, unmodified, and nothing said about the other."""
         job = self.press(name)
+        self.assertIs(launched(dock), job)
         self.assertEqual((job.checks, len(job.processes)), ((name,), 1))
         self.assertRegex(verdict(), rf"^{name} \d+:\d\d$")
         self.assertTrue(dock.buttons[name].checked and dock.buttons[name].enabled)
@@ -286,7 +288,8 @@ class OneCheck(unittest.TestCase):
         again()
         self.assertEqual(verdict(), f"DRC {before['drc_count']} · LVS —")
         # Also when it fails.
-        self.press("LVS").deadline = 0
+        self.press("LVS")
+        launched(dock).deadline = 0
         self.watched()
         again()
         self.assertIn("timed out", dock.status.text)
@@ -325,7 +328,8 @@ class OneCheck(unittest.TestCase):
                     self.assertEqual((head(second), head(first)), (running, kept))
                     self.press_to_stop(second)
                     self.assertEqual((head(second), head(first)), (before, kept))
-                    self.press(second).deadline = 0
+                    self.press(second)
+                    launched(dock).deadline = 0
                     self.assertEqual(head(second), running)
                     tick()
                     self.assertFalse(dock.job)
@@ -410,6 +414,8 @@ class OneCheck(unittest.TestCase):
     def test_press_again_to_stop(self):
         for name in ("DRC", "LVS", "Submission check"):
             job = self.press(name)
+            if name != "Submission check":
+                self.assertIs(launched(dock), job)
             processes = job.processes[:]
             self.press_to_stop(name)
             self.assertTrue(all(p.poll() is not None for p in processes) and (processes or name == "Submission check"))
@@ -511,6 +517,7 @@ class OneCheck(unittest.TestCase):
         """A run keeps going behind another tab, and its result waits for the return."""
         first, tab = self.ed, win.current_view_index
         job = self.press("DRC")
+        self.assertIs(launched(dock), job)
         self.open(self.gds)
         self.assertEqual((dock.report, dock.job, verdict()), (None, None, "DRC — · LVS —"))
         self.assertTrue(dock.buttons["DRC"].enabled and not dock.buttons["DRC"].checked)

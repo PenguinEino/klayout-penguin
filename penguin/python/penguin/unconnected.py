@@ -28,7 +28,7 @@ def check(ed, work, layer, region, trial):
     if not region.strange_polygon_check().is_empty():
         return [Violation("INVALID", "Self-intersecting polygon", layer, region.bbox())], ""
     drc = ed.mode != "Post Edit"
-    faults = device_edit.unconfirmed(ed, device_edit.faults(work.bodies, layer, region - work.layers[layer]))
+    faults = device_edit.unconfirmed(ed, device_edit.adding(work, layer, region))
     if drc:
         faults.extend(device_edit.pending(work, layer, work.local_drc({layer: region})))
     if not trial and not any(f.blocking for f in faults):

@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import pya
 from penguin import dimension, ratsnest, ui
@@ -129,6 +130,22 @@ class Ratsnest(unittest.TestCase):
         # Far beyond the screen on both sides.
         self.line(-1e6, 5, 1e6, 5)
         self.assertGreater(sum(self.across(2, 5)), 0)
+
+    def test_one_moving_line(self):
+        """The moving line leaves no trace. A pan recomputes the stationary line too."""
+        fixed = E(-7, -3, 7, -3), ratsnest.REST
+        ratsnest.show(self.lines, self.view, [fixed, (E(-7, 0, 7, 0), ratsnest.ACTIVE)])
+        self.assertGreater(sum(self.across(2, 0)), 0)
+        line = self.lines[0]
+        with patch.object(line, "strokes", wraps=line.strokes) as projected:
+            ratsnest.show(self.lines, self.view, [fixed, (E(-7, 3, 7, 3), ratsnest.ACTIVE)])
+            self.assertEqual(sum(self.across(2, 0)), 0)
+            self.assertGreater(sum(self.across(2, 3)), 0)
+            self.assertGreater(sum(self.across(2, -3)), 0)
+            projected.assert_not_called()
+            self.view.pan_center(pya.DPoint(1, 2))
+            self.assertGreater(sum(self.across(2, -3)), 0)
+            self.assertTrue(projected.called)
 
     def test_same_place(self):
         """A frame marks a missing via, or a line that is too short at this zoom."""

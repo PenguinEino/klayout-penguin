@@ -168,6 +168,22 @@ class MoveVeto(unittest.TestCase):
         self.assertEqual(self.ed.base.probe("M1", P(-12000, 7000)), {"A"})
         self.assertFalse(self.ed.base.probe("M1", P(-12000, 0)))
 
+    def test_click_after_a_missing_motion(self):
+        """A legal hover, then a short at a new coordinate with no intervening MouseMove."""
+        self.fixture()
+        for tool, start in (("move", (-12, 0)), ("partial", (-9, 0))):
+            with self.subTest(tool=tool):
+                self.start(start, tool)
+                self.mouse(0, 0, click=False)
+                self.assertFalse(hooks.faults, panel.status.text)
+                before = self.state()
+                self.ed.guard.vetoed = False
+                self.mouse(10, 0, motion=False)
+                self.assertTrue(self.ed.guard.vetoed, panel.status.text)
+                self.assertIn("Short", panel.status.text)
+                self.assertEqual(self.state(), before)
+                self.view.cancel()
+
     def test_spacing_and_smart_snap(self):
         self.fixture()
         self.start()

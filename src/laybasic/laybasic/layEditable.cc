@@ -140,13 +140,24 @@ Editables::try_del (db::Transaction *transaction)
     return false;
   }
 
-  std::unique_ptr<db::Transaction> trans_holder (transaction ? transaction : new db::Transaction (manager (), tl::to_string (tr ("Delete"))));
+  std::unique_ptr<db::Transaction> trans_holder (transaction);
 
   if (has_selection ()) {
+
+    //  Starting an empty transaction would discard Redo without a guard.
+    if (! trans_holder) {
+      trans_holder.reset (new db::Transaction (manager (), tl::to_string (tr ("Delete"))));
+    }
 
     try {
 
       trans_holder->open ();
+
+      //  The begin-edit callback can clear the selection. Do not queue
+      //  even the screen update when there is nothing left to remove.
+      if (! has_selection ()) {
+        return true;
+      }
 
       cancel_edits ();
 

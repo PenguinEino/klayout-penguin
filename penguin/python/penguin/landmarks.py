@@ -42,7 +42,12 @@ def _limit(default, value, mode):
     return min(value, default) if mode == 1 else max(value, default) if mode == 2 else value
 
 
-def displays(ed, layer):
+def visible(view, node):
+    """Use the canvas mask as well as the inherited visibility of the tree."""
+    return view.is_layer_visible(node) if hasattr(view, "is_layer_visible") else node.visible_(True)
+
+
+def displays(ed, layer=None):
     """How the view shows the shapes near this layer: (layer index, name, transformation, hierarchy levels).
 
     Ask again for every pointer position, since the user can hide a layer at any time.
@@ -52,7 +57,8 @@ def displays(ed, layer):
     if view.is_cell_hidden(ed.top.cell_index(), cv):
         return []
     # Routing layers and cuts have a common landing, device masks an enclosure.
-    names = ed.base.process.snap_layers(layer)
+    # Move and Paste can involve several layers at once.
+    names = ed.base.tech.layers if layer is None else ed.base.process.snap_layers(layer)
     layout = ed.top.layout()
     layers = {layout.find_layer(*ed.base.tech.layers[name]): name
               for name in names if name in ed.base.tech.layers}
@@ -60,7 +66,7 @@ def displays(ed, layer):
     found = []
     for node in view.each_layer():
         index = node.layer_index()
-        if index not in layers or node.source_cellview_(True) != cv or not node.visible_(True):
+        if index not in layers or node.source_cellview_(True) != cv or not visible(view, node):
             continue
         lo, hi = view.min_hier_levels, view.max_hier_levels
         if node.has_lower_hier_level(True):

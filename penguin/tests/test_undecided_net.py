@@ -164,6 +164,95 @@ class UndecidedNet(base.PathKeepout):
         self.ed.refresh()
         gui.settle()
 
+    def canvas_width(self, width):
+        window = gui.window
+        self.addCleanup(window.resize, window.width, window.height)
+        window.resize(window.width + width - self.canvas.width, window.height + 824 - self.canvas.height)
+        gui.settle()
+        self.view.zoom_box(pya.DBox(-24, -17, 18, 17))
+        gui.settle()
+        self.assertEqual((self.canvas.width, self.canvas.height), (width, 824))
+
+    def test_half_step_after_a_diagonal(self):
+        """#556 The last diagonal ends between edit grid lines. Do not step over the wall."""
+        self.spread("M2", "diagonal")
+        for width in (1054, 1053, 1055, 908):
+            with self.subTest(width=width):
+                self.canvas_width(width)
+                self.mode("polygon")
+                for at in ((-1.33, 11.72), (-1.99, 2.78), (12.91, 5.85), (-4.35, -4.04)):
+                    self.mouse(*at, click=False)
+                    self.mouse(*at)
+                before = list(hooks.area.points)
+                self.assertEqual(len(before), 4)
+                self.mouse(4.84, -2.02, click=False)
+                self.mouse(4.84, -2.02)
+                points = hooks.area.points
+                self.assertEqual(points[:-1], before)
+                if width == 908:
+                    self.assertTrue(self.PIECES[1].contains(points[-1]))  # Actual contact.
+                else:
+                    self.assertEqual(before[-1], P(-5575, -2825))
+                    self.assertEqual(points[-1], before[-1])  # No edge at a gap of 0.175 µm.
+                self.key(qt.Key_Return)
+                self.assertEqual(self.top.shapes(self.index).size(), 4)
+                self.key(qt.Key_Escape)
+
+    def test_spacing_without_a_width_fault(self):
+        """One loose piece. A plain trapezoid with a 1.15 µm gap breaks spacing alone."""
+        self.begin("M2", named=False, metal=self.PIECES[1], angle="diagonal")
+        self.canvas_width(1054)
+        self.view.set_config("edit-grid", "0.1")  # The half step is on the 50 nm manufacturing grid.
+        self.addCleanup(setattr, panel.snap, "checked", True)
+        for snap in (True, False):
+            panel.snap.checked = snap
+            self.mode("polygon")
+            for point in ((-12, 9), (-12, 3.6), (-6.5, -1.8)):
+                self.mouse(*point)
+            before = list(hooks.area.points)
+            self.assertEqual(before[-1], P(-6550, -1850))
+            self.mouse(11, -2, click=False)
+            preview = distance(spy.polygon, self.metal)
+            self.mouse(11, -2)
+            self.assertEqual(hooks.area.points[:-1], before)
+            if snap:
+                self.assertGreaterEqual(preview, SPACE["M2"])
+                self.assertEqual(hooks.area.points[-1], before[-1])
+                self.key(qt.Key_Backspace)
+                self.assertEqual(hooks.area.points, before)
+            else:
+                # The unfinished edge may still join this metal. The full
+                # check at Enter must independently reject the actual gap.
+                self.assertEqual(preview, 1150)
+                self.mouse(11, 9, click=False)
+                self.assertEqual([f.rule for f in hooks.faults], ["M2.S1"])
+                self.key(qt.Key_Return)
+                self.assertIn("M2.S1", panel.status.text)
+                self.assertEqual(self.top.shapes(self.index).size(), 1)
+            self.key(qt.Key_Escape)
+
+    def test_contact_and_provisional_closing_edge(self):
+        """Only clicked edges are fixed. A provisional return can still move, and actual contact is legal."""
+        self.begin("M2", named=False, metal=self.PIECES[1])
+        for points in (((-12, 9), (-12, -3), (7, -3), (7, 9)),
+                       ((-12, -2), (-12, 9), (11, 9), (11, 1), (-1, 1), (-1, -2))):
+            self.mode("polygon")
+            fixed = []
+            for x, y in points:
+                self.mouse(x, y, click=False)
+                if (x, y) == (11, 9):
+                    self.assertIn("M2.S1", [f.rule for f in hooks.faults])
+                self.mouse(x, y)
+                fixed.append(P(1000 * x, 1000 * y))
+                self.assertEqual(hooks.area.points, fixed)
+            self.key(qt.Key_Return)
+            self.assertEqual(self.top.shapes(self.index).size(), 2, panel.status.text)
+            self.assertTrue((self.shapes() ^ (R(self.metal) + R(pya.Polygon(fixed)))).is_empty())
+            gui.window.call_menu("cm_undo")
+            gui.settle()
+            panel.tick()
+            self.assertTrue((self.shapes() ^ R(self.metal)).is_empty())
+
     def test_random_boxes(self):
         """The box also stays off all metal that it would only cover. The pointer has to be on it."""
         rng, joined = random.Random(4030), 0

@@ -15,12 +15,14 @@ import pya
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_path_keepout as base
+from test_device_rules import rr
 from test_path_keepout import B, P, R, editor, gui, hooks, panel, qt, window
-from penguin import alignment, landmarks, snap_marks, stock_move
+from penguin import alignment, landmarks, schematic, snap_marks, stock_move, verify
 
 WALL = B(2000, -8000, 8000, 12000)  # Another net.
 OWN = B(-20000, -4000, -17000, -1000)  # What moves, with its center at (-18.5, -2.5).
 STOP = (WALL.left - 1400 - OWN.right) / 1000  # The displacement at the minimum spacing.
+AC = B(-15000, -15000, 15000, 15000)
 
 
 def marks():
@@ -68,6 +70,7 @@ def told(axis, spots=()):
 
 class Scenes(base.PathKeepout):
     away = -3, -3  # A displacement without a snap.
+    poses = ()  # InChild supplies the placements in PARENT.
 
     def begin(self, peers, layer="M1", own=OWN):
         self.start(layer, [], angle="ortho")
@@ -348,6 +351,74 @@ class Scenes(base.PathKeepout):
                     self.assertEqual((bright & R(B(-1, -1, 1, 1).moved(round(1000 * x), 0))).is_empty(), gray, x)
             self.doCleanups()
 
+    def unfinished_resistor(self):
+        # Well, octagonal AR, contacts and pads, before the ring and its well tie.
+        parts = [(k, shape.transformed(pya.Trans(-9000, -2000))) for k, shape in rr(width=4000)[:6]]
+        self.bare("GC", *parts)
+        self.view.clear_transactions()
+
+    def test_turn_beside_a_resistor(self):
+        """After a straight run, turn up to the closest legal place beside an unfinished resistor (#611)."""
+        first = [(-17, -6), (13, -6)]
+        for width, fixed, moves, end in (
+                (2000, first, [(13, 8)], (13000, -3050)),
+                (2200, [(13, 6), (-17, 6)], [(-17, -9)], (-17000, 3050)),
+                (3000, [(-17, -6), (-17, 0), (-17, 6)], [(13, 6)], (-10050, 6000)),
+                (2200, first, [(13, 8), (13, -4)], (13000, -4000)),
+                (2200, first, [], (13000, -3050))):  # Click with no motion.
+            with self.subTest(width=width, fixed=fixed, moves=moves), mock.patch.dict(base.WIDTH, GC=width):
+                self.unfinished_resistor()
+                before = editor.snapshot(self.top, None)
+                self.assertEqual([f.rule for f in before.report(True)], ["GC.R1"])
+                original = verify.revision(self.top)
+                self.mode("path")
+                for p in fixed:
+                    self.mouse(*p)
+                for p in moves:
+                    self.mouse(*p, click=False)
+                if moves:
+                    tip = self.end()
+                    self.assertEqual((tip.x, tip.y), end, panel.status.text)
+                self.mouse(*(moves[-1] if moves else (13, 8)), motion=False)
+                self.key(qt.Key_Return)
+                self.assertFalse(self.view.is_transacting())
+                path, = (s.path for s in self.top.shapes(self.index).each() if s.is_path())
+                *_, tip = path.each_point()
+                self.assertEqual((tip.x, tip.y), end)
+                expected = pya.Path([P(x * 1000, y * 1000) for x, y in fixed] + [P(*end)], width)
+                self.assertTrue((self.shapes() ^ R(expected)).is_empty())
+                after = editor.snapshot(self.top, None)
+                self.assertEqual(after.violations_since(before, True), [])
+                self.assertCountEqual([f.rule for f in after.report(True)], ["GC.R1", "GC.R2", "GA.CO", "GC.ANT"])
+                drawn = verify.revision(self.top)
+                self.key(qt.Key_Escape)
+                window.cm_undo()
+                gui.settle()
+                self.assertEqual(verify.revision(self.top), original)
+                window.cm_redo()
+                gui.settle()
+                self.assertEqual(verify.revision(self.top), drawn)
+            self.doCleanups()
+
+    def test_rejected_turn_beside_a_resistor(self):
+        """The independent commit check still catches a narrow wire and a turn with snapping off."""
+        for width, snap, rule in ((1200, True, "AR.PW"), (2200, False, "AR.GC")):
+            with self.subTest(width=width, snap=snap), mock.patch.dict(base.WIDTH, GC=width):
+                self.unfinished_resistor()
+                original = verify.revision(self.top)
+                self.addCleanup(setattr, panel.snap, "checked", panel.snap.checked)
+                panel.snap.checked = snap
+                self.mode("path")
+                for p in ((-17, -6), (13, -6), (13, 8)):
+                    self.mouse(*p)
+                self.key(qt.Key_Return)
+                panel.tick()
+                self.assertTrue(self.ed.guard.vetoed)
+                self.assertIn(rule, panel.status.text)
+                self.assertFalse(self.view.is_transacting() or window.manager().has_undo())
+                self.assertEqual(verify.revision(self.top), original)
+            self.doCleanups()
+
     def test_wide_wire_covers_a_cut(self):
         """Wide enough, the wire waits in front of the cut only until it covers it as a whole."""
         for layer, width, other, peer, whole in (
@@ -374,6 +445,174 @@ class Scenes(base.PathKeepout):
                 far = (self.end() - P(round(1000 * x), round(1000 * y))).length()
                 self.assertLess(far, 2500, (x, y, str(self.end())))
                 self.assertIn("AN–GC 0.4", marks(), (x, y, panel.status.text))
+
+    def device(self, layer, kind):
+        """A device of the library in the middle of the view."""
+        self.bare(layer)
+        self.view.set_config("edit-connect-angle-mode", "any")
+        layout, library = self.top.layout(), schematic._library()
+        cell = layout.cell(layout.add_pcell_variant(library, library.layout().pcell_id(kind), {}))
+        self.top.insert(pya.CellInstArray(cell.cell_index(), pya.Trans(P(0, 0) - cell.bbox().center())))
+        self.ed.refresh()
+        self.view.zoom_box(pya.DBox(self.top.dbbox()).enlarged(8, 8))
+        gui.settle()
+        panel.tick()
+
+    def test_wire_leaves_a_ring(self):
+        """The poly ring of a resistor is part of the wire only under the pointer. Beside it nothing keeps the wire there (#566)."""
+        def follow(*way):
+            self.mode("path")
+            self.mouse(0, 10)
+            for p in way:
+                self.mouse(*p, click=False)
+            found = str(hooks.steer.result.path), marks(), bool(shown())
+            self.view.cancel()
+            return found
+
+        onto = (-.35, 2.55), (2.32, 3.44)
+        aims = {(5, 1.66): 6100, (5, -1.9): 6100,  # Off the ring, the wire waits outside again.
+                (5, -3.67): 2900, (10.32, -1): 2900}  # On another side of it, it goes on up to the resistor.
+        with mock.patch.dict(base.WIDTH, GC=1000):
+            self.device("GC", "res_diff")
+            fresh = {aim: follow(aim) for aim in aims}
+            for aim, end in aims.items():
+                with self.subTest(aim=aim):
+                    self.assertIn(";0,3400;23", follow(*onto)[0])
+                    path, told, seen = follow(*onto, aim)
+                    self.assertTrue(seen, path)
+                    self.assertIn(f",{end})", path, told)
+                    # A wire that was left on the ring has no part in the next one from the same place.
+                    follow(*onto)
+                    self.assertEqual(follow(aim), fresh[aim])
+
+    def test_start_close_to_a_border(self):
+        """Without the room for a bend the wire stays at its start, and never leads away from the pointer (#566)."""
+        for layer, width, other, y, aims in (
+                ("GC", 1000, "GR", 9.7, (9.4, 5)), ("M1", 2000, "M1", 10.4, (9.5, 9)), ("M1", 2000, "PO", 13, (7.5, 5))):
+            with self.subTest(layer=layer, other=other), mock.patch.dict(base.WIDTH, {layer: width}):
+                self.bare(layer, (other, B(0, -6000, 6000, 8000)))
+                self.view.set_config("edit-connect-angle-mode", "any")
+                self.mode("path")
+                self.mouse(1.3, y)
+                for aim in aims:
+                    self.mouse(1.3, aim, click=False)
+                    self.assertEqual((self.end().x, self.end().y), (1300, round(1000 * y)), (aim, panel.status.text))
+                    self.mouse(9, aim, click=False)
+                    self.assertGreater(self.end().x, 7000, (aim, panel.status.text))  # To the side there is a way on.
+            self.doCleanups()
+
+    def test_wire_beside_a_capacitor(self):
+        """Poly keeps away from the well of a capacitor (GA.CX), and says so, wherever the pointer is above it (#566)."""
+        with mock.patch.dict(base.WIDTH, GC=1000):
+            self.device("GC", "moscap")
+            self.mode("path")
+            self.mouse(-30, 0)
+            for x, end, text in (-28, -28, ""), (-25, -25.15, "WN–GC 1.5"), (-20, -25.15, "WN–GC 1.5"), (0, -25.15, "WN–GC 1.5"):
+                self.mouse(x, 0, click=False)
+                self.assertEqual(self.end().y, 0)
+                self.assertAlmostEqual(self.end().x, 1000 * end, delta=50 if x == end else 0, msg=(x, panel.status.text))
+                if text:
+                    self.assertEqual(marks(), text, (x, panel.status.text))
+            for x, y in (-11.35, 15.3), (15.3, 15.3), (0, -.7), (-24, -20):
+                self.mouse(x, y, click=False)
+                self.assertAlmostEqual(self.end().x, -25400, delta=250, msg=(x, y, panel.status.text))
+                self.assertTrue(shown(), (x, y, panel.status.text))
+
+    def bend_around_ac(self, snap, *existing, mode=editor.WHILE_DRAWING):
+        with mock.patch.dict(base.WIDTH, GC=2200):
+            self.bare("GC", ("AC", AC), *existing)
+        self.addCleanup(setattr, panel.mode, "currentText", panel.mode.currentText)
+        panel.mode.currentText = mode
+        self.view.zoom_box(pya.DBox(-48, -44, 48, 44))
+        gui.settle()
+        self.view.clear_transactions()
+        original = verify.revision(self.top)
+        self.addCleanup(setattr, panel.snap, "checked", panel.snap.checked)
+        panel.snap.checked = snap
+        self.mode("path")
+        self.mouse(-33, -30)
+        self.mouse(32, -30)
+        self.assertEqual(len(hooks.placed), 2)
+        return original, list(hooks.placed)
+
+    def check_ac_edges(self, faults):
+        """Each placement reports the four directed edges in KEEP coordinates, even after a mirror."""
+        owners = ["", *(f"Parent PARENT/{path}" for path in self.poses)]
+        sides = list(pya.Polygon(AC).each_edge())
+        found = []
+        for fault in faults:
+            self.assertEqual((fault.rule, fault.layer), ("AC.GC", "AC"))
+            self.assertEqual(len(fault.edges), 1)
+            edge, = fault.edges
+            self.assertEqual(fault.box, edge.bbox())
+            found.append((fault.message.rpartition(" · ")[0], edge.p1, edge.p2))
+        self.assertCountEqual(found, [(owner, e.p1, e.p2) for owner in owners for e in sides])
+
+    def test_ac_inside_a_bend(self):
+        """#612 The AC lies far from both legs. Do not wait for Return to check its enclosure."""
+        original, fixed = self.bend_around_ac(False)
+        self.mouse(32, 31, click=False)
+        self.check_ac_edges(hooks.faults)
+        self.assertIn("AC.GC", panel.status.text)
+        self.mouse(32, 31, motion=False)
+        self.assertTrue(self.ed.guard.vetoed)
+        self.assertEqual(hooks.placed, fixed)
+        self.key(qt.Key_Return)
+        self.assertTrue(self.ed.guard.vetoed)
+        self.key(qt.Key_Escape)
+        self.assertEqual(verify.revision(self.top), original)
+        self.assertFalse(self.view.is_transacting() or window.manager().has_undo() or window.manager().has_redo())
+
+    def test_bend_over_two_legs(self):
+        """#621 Adding a path inside existing metal puts the same AC edges in the official search."""
+        legs = ("GC", B(-35000, -32500, 35000, -27500)), ("GC", B(29500, -27500, 35000, 34000))
+        for mode in (editor.WHILE_DRAWING, "Enforce", "Notify"):
+            with self.subTest(mode=mode):
+                original, fixed = self.bend_around_ac(False, *legs, mode=mode)
+                outline = self.shapes()
+                self.mouse(32, 31, click=False)
+                self.check_ac_edges(hooks.faults)
+                self.assertIn("AC.GC", panel.status.text)
+                self.mouse(32, 31, motion=False)
+                if mode != "Notify":
+                    self.assertEqual(hooks.placed, fixed)
+                self.key(qt.Key_Return)
+                self.assertEqual(self.ed.guard.vetoed, mode != "Notify")
+                self.key(qt.Key_Escape)
+                self.assertTrue((self.shapes() ^ outline).is_empty())
+                self.assertEqual(verify.revision(self.top) == original, mode != "Notify")
+                self.assertEqual(window.manager().has_undo(), mode == "Notify")
+                self.assertFalse(self.view.is_transacting() or window.manager().has_redo())
+                self.doCleanups()
+
+    def test_stop_beside_ac(self):
+        """The last legal 50 nm step is just beyond the 1.4 µm limit, also after backing up."""
+        original, fixed = self.bend_around_ac(True)
+        before = editor.snapshot(self.top, None)
+        self.assertEqual([f.rule for f in before.report(True)], ["AC.R1"])
+        stop = P(fixed[-1].x, -16450)
+        self.mouse(32, 31, click=False)
+        self.assertEqual(self.end(), stop, str(hooks.steer.result.path))
+        self.mouse(32, -21, click=False)
+        self.assertLess(self.end().y, stop.y)
+        self.mouse(32, 31, click=False)
+        self.assertEqual(self.end(), stop, str(hooks.steer.result.path))
+        self.mouse(32, 31, motion=False)
+        self.assertEqual(hooks.placed, [*fixed, stop])
+        self.key(qt.Key_Return)
+        self.assertFalse(self.view.is_transacting() or self.ed.guard.vetoed)
+        self.assertTrue((self.shapes() ^ R(pya.Path([*fixed, stop], 2200))).is_empty())
+        after = editor.snapshot(self.top, None)
+        self.assertEqual(after.violations_since(before, True), [])
+        self.assertCountEqual([f.rule for f in after.report(True)], ["AC.R1", "GA.CO", "GC.ANT"])
+        drawn = verify.revision(self.top)
+        self.key(qt.Key_Escape)
+        window.cm_undo()
+        gui.settle()
+        self.assertEqual(verify.revision(self.top), original)
+        window.cm_redo()
+        gui.settle()
+        self.assertEqual(verify.revision(self.top), drawn)
 
     def test_drawing_far_beside_a_corner(self):
         """What holds a drawing that comes from far away. Each dimension is the one between the two closest points."""
@@ -718,6 +957,50 @@ class Scenes(base.PathKeepout):
                                  {str(pya.Polygon(shapes[name]) if isinstance(shapes[name], pya.Box) else shapes[name])
                                   for name in expected.split()})
 
+    def test_missing_motion(self):
+        """An abrupt click still uses its own snap, even if only the preceding position had a hover."""
+        for tool in ("move", "partial", "path", "polygon", "box", "paste"):
+            results = []
+            for motion in (True, False):
+                self.begin([WALL])
+                self.view.set_config("edit-snap-to-objects", "false")
+                if tool in ("move", "partial"):
+                    self.grab(tool, (-18.5 if tool == "move" else -17, -2.5))
+                    self.go(7)
+                    self.mouse(self.at[0] + STOP - 5 * self.px, self.at[1], motion=motion)
+                    own, = [s.bbox() for s in self.top.shapes(self.index).each() if s.bbox() != WALL]
+                    self.assertEqual(own.right, WALL.left - 1400)
+                elif tool == "paste":
+                    self.mode("select")
+                    self.mouse(-18.5, -2.5)
+                    window.call_menu("cm_copy")
+                    self.mouse(-10, -2.5, click=False)
+                    window.call_menu("cm_paste_interactive")
+                    gui.settle()
+                    self.mouse(-9, -2.5, click=False)
+                    self.mouse(-4, -2.5, motion=motion)
+                    pasted, = [s.bbox() for s in self.top.shapes(self.index).each() if s.bbox() not in (OWN, WALL)]
+                    self.assertEqual(pasted.right, -4000)
+                else:
+                    self.mode(tool)
+                    self.mouse(-18.5, -2.5)
+                    if tool == "polygon":
+                        self.mouse(-18.5, 3)
+                    y = -2.5 if tool == "path" else 3
+                    self.mouse(-12, y, click=False)
+                    self.mouse(-6, y, motion=motion)
+                    if tool != "box":
+                        self.assertEqual(hooks.area.points[-1], P(-6000, round(y * 1000)))
+                        if tool == "polygon":
+                            self.mouse(-6, -2.5)
+                        self.key(qt.Key_Return)
+                    placed, = [s.bbox() for s in self.top.shapes(self.index).each() if s.bbox() not in (OWN, WALL)]
+                    self.assertEqual(placed.right, -6000)
+                results.append(sorted(str(s) for s in self.top.shapes(self.index).each()))
+                self.key(qt.Key_Escape)
+                self.doCleanups()
+            self.assertEqual(*results, tool)
+
     def test_slow_check(self):
         """A check that takes too long for every motion waits for the pointer to rest. The snap does not."""
         self.begin([WALL, B(-14000, 5000, -8000, 9000)])
@@ -778,6 +1061,126 @@ class Scenes(base.PathKeepout):
                                 self.assertEqual(marks(), "", panel.status.text)
             self.key(qt.Key_Escape)
             self.doCleanups()
+
+    def toward_wall(self, kind, own):
+        """One edge of a wide or narrow notch, one box, or two boxes approaching a horizontal wall."""
+        from test_polygon_edge import contour
+        notch, pair = kind in ("wide", "notch"), kind in ("move", "partial")
+        source = contour(kind, 4000) if notch else B(-9000, 4000, -5000, 9000)
+        self.wall = B(-2000, -3000, 2000, 0) if notch else B(-13000, -3000, 13000, 0)
+        self.begin([self.wall], own=source)
+        if pair:
+            second = self.top.shapes(self.index).insert(B(3000, 4000, 7000, 9000))
+            second.set_property(editor.NET, editor.PREFIX + "N0")
+        if own:
+            self.one_net()
+        else:
+            self.ed.refresh()
+            gui.settle()
+        self.view.set_config("edit-snap-to-objects", "false")
+        self.start_x, self.by = 0 if notch else -7, 2.5 if kind == "move" else 0
+        self.mode("select" if kind == "move" else "partial")
+        if pair:
+            self.mouse(self.start_x, 4 + self.by, mods=qt.NoModifier if self.by else qt.ShiftModifier)
+            self.mouse(5, 4 + self.by, mods=qt.ShiftModifier)
+        if self.by:
+            self.mode("move")
+        self.mouse(self.start_x, 4 + self.by)
+        self.mouse(self.start_x, 3.6 + self.by, click=False)
+        self.assertEqual(len(hooks.move.final[2]), 2 if pair else 1)
+
+    def at_gap(self, gap, dy, slow):
+        move = hooks.move
+        move.cost = int(slow)
+        self.mouse(self.start_x, 4.85 + self.by, click=False)  # Release the previous landmark first.
+        move.cost = int(slow)
+        self.to = self.start_x, self.by + gap + dy * self.px
+        self.mouse(*self.to, click=False)
+        self.assertEqual(move.deferred, slow, panel.status.text)
+        guides = sorted((type(m).__name__, *(str(getattr(m, k, "")) for k in ("a", "b", "at", "edge", "value")))
+                        for m in shown())
+        return sorted(str(poly) for poly in move.final[2].values()), guides
+
+    def test_delayed_snaps(self):
+        """#558 Compare the complete preview and marks, with the CPU threshold forced either way."""
+        for kind in ("wide", "notch", "partial", "move", "single"):
+            for own in (False, True):
+                self.toward_wall(kind, own)
+                with mock.patch.object(hooks.move, "rest", return_value=None):
+                    for gap in (0, 1.4, 2):
+                        for dy in (-6, 0, 6):
+                            with self.subTest(kind=kind, own=own, gap=gap, dy=dy):
+                                quick = self.at_gap(gap, dy, False)
+                                candidate = stock_move.stock_candidate
+                                with mock.patch.object(candidate, "assess", wraps=candidate.assess) as replay:
+                                    self.assertEqual(self.at_gap(gap, dy, True), quick)
+                                    # An independent idle search can verify a Partial range.
+                                    # The motion itself must not replay a candidate.
+                                    self.assertTrue(all("matched" in c.kwargs for c in replay.call_args_list))
+                                if kind == "wide" and gap == 2:
+                                    self.assertEqual(marks(), "2")
+                                if not own and not gap:
+                                    self.assertFalse(marks())
+                self.key(qt.Key_Escape)
+                hooks._rested()
+                self.assertFalse(shown() or hooks.move)
+                self.doCleanups()
+
+    def test_delayed_click(self):
+        """While drawing the click still passes. A real spacing violation or short must be listed."""
+        for kind, own, gap, dy, rule in (("wide", False, 2, -6, None), ("wide", False, 1.4, 0, "M1.SW"),
+                                         ("partial", False, 0, -6, "SHORT"), ("move", True, 0, 6, "M1.S1")):
+            results = []
+            for slow in (False, True):
+                self.toward_wall(kind, own)
+                before = self.shapes()
+                with mock.patch.object(hooks.move, "rest", return_value=None):
+                    preview, guides = self.at_gap(gap, dy, slow)
+                    self.mouse(*self.to, motion=False)
+                gui.settle()
+                panel.tick()
+                actual = sorted(str(s.polygon) for s in self.top.shapes(self.index).each() if s.bbox() != self.wall)
+                self.assertEqual(actual, preview, (kind, slow))
+                issues = sorted(f.rule for f in self.ed.issues if f.rule != "OPEN")
+                if rule:
+                    self.assertIn(rule, issues)
+                else:
+                    self.assertFalse(issues)
+                results.append((actual, guides, issues))
+                self.key(qt.Key_Escape)
+                window.cm_undo()
+                gui.settle()
+                panel.tick()
+                self.assertTrue((self.shapes() ^ before).is_empty())
+                self.doCleanups()
+            self.assertEqual(*results, kind)
+
+    def test_delayed_view_switch(self):
+        self.toward_wall("wide", False)
+        session, before = hooks.move, self.shapes()
+        with mock.patch.object(session, "rest", return_value=None):
+            self.at_gap(2, -6, True)
+            self.assertEqual(marks(), "2")
+            other = window.create_layout("TR-1um", 1)
+            try:
+                other.cell = other.layout().create_cell("OTHER")
+                gui.settle()
+                hooks._rested()
+                self.assertFalse(hooks.move or shown() or hooks.markers)
+            finally:
+                window.close_current_view()
+                gui.settle()
+                panel.tick()
+        self.assertIsNone(session.rest())
+        self.assertTrue((self.shapes() ^ before).is_empty())
+        self.view.cancel()
+        self.mode("partial")
+        self.mouse(0, 4)
+        self.mouse(0, 1.4, click=False)
+        self.assertIsNot(hooks.move, session)
+        self.assertIn("M1.SW", [f.rule for f in hooks.faults])
+        self.assertFalse(marks())
+        self.key(qt.Key_Escape)
 
     def test_one_wait(self):
         """A check that a busy computer keeps waiting does not count as slow. Real work does, until the pointer rests."""
@@ -859,6 +1262,383 @@ class Scenes(base.PathKeepout):
         self.assertNotEqual(self.go(STOP, 9, -5)[0], STOP)
         gui.ctrl(self.canvas, False)
         self.assertEqual(self.go(STOP, 9, -5)[0], STOP)
+
+    def alignment_layer(self, child=False):
+        """The left edge of a contact is the only vertical guide near x = -5."""
+        self.begin([], own=base.PAD)
+        layout = self.top.layout()
+        co = layout.layer(*editor.LAYERS["CO"])
+        self.target = layout.create_cell("CONTACT") if child else self.top
+        self.target.shapes(co).insert(B(-5000, 5500, -4000, 6500))
+        if child:
+            self.top.insert(pya.CellInstArray(self.target.cell_index(), pya.Trans()))
+            self.view.max_hier()
+        self.view.add_missing_layers()
+        self.ed.refresh()
+        gui.settle()
+        panel.net_focus.tick(force=True)
+        self.addCleanup(panel.net_focus.clear)
+        self.old = self.shapes()
+        return next(n for n in self.view.each_layer() if n.layer_index() == co)
+
+    def toggle_contact(self, index):
+        """Select CO in the real layer tree without making it the current drawing layer."""
+        tree, = [w for w in gui.app.allWidgets() if w.objectName == "layer_tree" and w.isVisible()]
+        for i in range(tree.model.rowCount()):
+            tree.selectionModel.select(tree.model.index(i, 0), pya.QItemSelectionModel.ClearAndSelect)
+            if [n.current().layer_index() for n in self.view.selected_layers()] == [index]:
+                break
+        else:
+            self.fail("Missing contact row")
+        self.assertEqual(self.view.current_layer.current().layer_index(), self.index)
+        window.call_menu("cm_lv_toggle_visibility")
+
+    def select_contact_cell(self):
+        """The same menu in a top cell and in the direct occurrence opened by Edit cell."""
+        cells = [self.top, self.target]
+        if self.ed.parent:
+            cells.insert(0, self.ed.parent.top)
+        tree, = [w for w in gui.app.allWidgets() if w.isVisible() and w.objectName == "tree"
+                 and w.inherits("QTreeView") and str(w.model.index(0, 0).data()).strip() == cells[0].name]
+        row = tree.model.index(0, 0)
+        for cell in cells[1:]:
+            tree.expand(row)
+            children = (tree.model.index(i, 0, row) for i in range(tree.model.rowCount(row)))
+            row, = [child for child in children if str(child.data()).strip() == cell.name]
+        tree.selectionModel.select(row, pya.QItemSelectionModel.ClearAndSelect)
+        self.assertEqual(self.view.selected_cells_paths(self.view.active_cellview_index),
+                         [[cell.cell_index() for cell in cells]])
+
+    def test_alignment_during_updates(self):
+        """The displayed positions must already agree before the click reaches the canvas."""
+        for change in ("layer menu", "dirty", "transaction", "levels", "cell menu"):
+            for restore in (False, True):
+                with self.subTest(change=change, restore=restore):
+                    co = self.alignment_layer(child=True).layer_index()
+                    if change == "cell menu":
+                        self.select_contact_cell()
+                    self.mode("path")
+                    self.mouse(-17, 0)
+                    self.mouse(-5.25, 0, click=False)
+                    self.assertEqual(self.end().x, -5000)
+                    self.assertTrue(told(0))
+                    for visible in ([False, True] if restore else [False]):
+                        if change == "layer menu":
+                            self.toggle_contact(co)
+                        elif change == "levels":
+                            window.call_menu("cm_max_hier" if visible else "cm_max_hier_1")
+                            self.assertEqual(self.view.max_hier_levels > 1, visible)
+                        elif change == "cell menu":
+                            window.call_menu("cm_cell_show" if visible else "cm_cell_hide")
+                            cv = self.view.active_cellview_index
+                            self.assertEqual(self.view.is_cell_hidden(self.target.cell_index(), cv), not visible)
+                        else:
+                            if change == "dirty":
+                                self.ed.invalidate()
+                            else:
+                                self.view.transaction("Toggle contact")
+                            next(n for n in self.view.each_layer() if n.layer_index() == co).visible = visible
+                            if change == "transaction":
+                                self.view.commit()
+                        gui.settle()
+                        panel.tick()
+                        gui.settle()
+                        if change not in ("levels", "cell menu"):
+                            node = next(n for n in self.view.each_layer() if n.layer_index() == co)
+                            self.assertEqual(landmarks.visible(self.view, node), visible)
+                        self.assertEqual(self.view.current_layer.current().layer_index(), self.index)
+                        self.assertEqual(told(0), visible, (marks(), panel.status.text))
+                        self.assertEqual(self.end().x, -5000 if visible else -5250)
+                    last = self.end()
+                    self.mouse(-5.25, 0, motion=False)
+                    self.assertEqual(hooks.area.points[-1], last)
+                    self.key(qt.Key_Return)
+                    self.assertEqual((self.shapes() - self.old).bbox().right, last.x)
+                    self.undo()
+                self.doCleanups()
+
+    def test_alignment_visibility(self):
+        """H and the layer panel update a stationary preview, including the click without another motion."""
+        for tool in ("path", "box", "polygon", "move", "partial"):
+            for button in ("H", "panel", "cell"):
+                with self.subTest(tool=tool, button=button):
+                    node = self.alignment_layer(child=button == "cell")
+                    x, y = -5.25, 0  # Five pixels from the guide, exactly on the manufacturing grid.
+                    if tool in ("move", "partial"):
+                        self.grab(tool, (-17, 0) if tool == "move" else (-14, 0))
+                        if tool == "move":
+                            x -= 3
+                        y = -7
+                    else:
+                        self.mode(tool)
+                        if tool == "polygon":
+                            self.mouse(-17, -3)
+                        self.mouse(-17, -3 if tool == "box" else 0)
+                    self.mouse(x, y, click=False)
+                    self.assertTrue(told(0), panel.status.text)
+                    for visible in (False, True, False):
+                        if button == "H":
+                            if not visible:
+                                self.key(qt.Key_H)
+                                self.assertTrue(told(0))  # Dimmed is still visible.
+                            self.key(qt.Key_H)
+                        elif button == "cell":
+                            toggle = self.view.show_cell if visible else self.view.hide_cell
+                            toggle(self.target.cell_index(), self.view.active_cellview_index)
+                            gui.settle()
+                        else:
+                            node.visible = visible
+                            gui.settle()
+                        self.assertEqual(landmarks.visible(self.view, node), visible or button == "cell")
+                        self.assertEqual(told(0), visible, (marks(), panel.status.text))
+                        if tool == "path":
+                            self.assertEqual(self.end().x, -5000 if visible else -5250)
+                        elif tool in ("move", "partial"):
+                            (preview,) = hooks.move.final[2].values()
+                            self.assertEqual(preview.bbox().right == -5000, visible)
+                    self.mouse(x, y, motion=False)
+                    if tool in ("path", "polygon"):
+                        self.assertEqual(hooks.area.points[-1], P(-5250, 0))
+                        if tool == "polygon":
+                            self.mouse(-5.25, -3)
+                        self.key(qt.Key_Return)
+                    if tool in ("move", "partial"):
+                        self.assertTrue((self.shapes() ^ R(preview)).is_empty())
+                        self.assertLess(self.shapes().bbox().right, -5000)
+                    else:
+                        self.assertEqual((self.shapes() - self.old).bbox().right, -5250)
+                    self.undo()
+                self.doCleanups()
+
+    def test_pending_hierarchy(self):
+        """A click can reach the canvas before the hierarchy notification has settled."""
+        self.alignment_layer(child=True)
+        self.mode("path")
+        self.mouse(-17, 0)
+        self.mouse(-5.25, 0, click=False)
+        self.assertEqual(self.end().x, -5000)
+        self.view.max_hier_levels = 1
+        self.mouse(-5.25, 0, motion=False)
+        self.assertEqual(hooks.area.points[-1], P(-5250, 0))
+        self.view.max_hier()
+        gui.settle()
+        self.key(qt.Key_Return)
+        self.assertEqual((self.shapes() - self.old).bbox().right, -5250)
+        self.undo()
+
+    def test_dirty_alignment(self):
+        """An invalidated extraction need not have sent a geometry signal to clear the old preview."""
+        for visible in (False, True):
+            for click in (False, True):
+                for tick in (False, True):
+                    with self.subTest(visible=visible, click=click, tick=tick):
+                        node = self.alignment_layer()
+                        node.visible = not visible
+                        gui.settle()
+                        before = verify.revision(self.top)
+                        self.mode("path")
+                        self.mouse(-17, 0)
+                        self.mouse(-5.25, 0, click=False)
+                        self.assertEqual(told(0), not visible)
+                        self.assertEqual(self.end().x, -5250 if visible else -5000)
+                        self.ed.invalidate()
+                        node.visible = visible
+                        expected = P(-5000 if visible else -5250, 0)
+                        if tick:
+                            gui.settle()
+                            panel.tick()
+                            self.assertEqual(told(0), visible)
+                            self.assertEqual(self.end(), expected)
+                        # Otherwise the very next event is the press, without processing the timer.
+                        if click:
+                            self.mouse(-5.25, 0, motion=False)
+                            self.assertEqual(hooks.area.points[-1], expected)
+                        self.key(qt.Key_Return)
+                        path, = [s.path for s in self.top.shapes(self.index).each() if s.is_path()]
+                        self.assertEqual(list(path.each_point())[-1], expected)
+                        after = verify.revision(self.top)
+                        self.undo()
+                        self.assertEqual(verify.revision(self.top), before)
+                        window.cm_redo()
+                        gui.settle()
+                        self.assertEqual(verify.revision(self.top), after)
+                    self.doCleanups()
+
+    def test_busy_alignment(self):
+        """A temporary change, or an event nested inside extraction, cannot move or confirm the end."""
+        node = self.alignment_layer()
+        co = node.layer_index()
+        self.mode("path")
+        self.mouse(-17, 0)
+        self.mouse(-5.25, 0, click=False)
+        self.assertEqual(self.end(), P(-5000, 0))
+        tracking = panel.tracking
+        with mock.patch.object(tracking, "refresh", wraps=tracking.refresh) as update:
+            self.view.transaction("Temporary visibility")
+            try:
+                node.visible = False
+                gui.settle()
+                tracking.check()
+                tracking.sync_visibility(before_input=True)
+                update.assert_not_called()
+            finally:
+                self.view.cancel_transaction()
+            gui.settle()
+            panel.tick()
+            node = next(n for n in self.view.each_layer() if n.layer_index() == co)
+            self.assertTrue(landmarks.visible(self.view, node))
+            self.assertTrue(told(0), (panel.status.text, marks()))
+            self.assertEqual(self.end(), P(-5000, 0))
+            update.assert_not_called()
+
+        refresh = self.ed.refresh
+
+        def nested(**kwargs):
+            panel.tick()
+            self.key(qt.Key_Return)
+            self.assertTrue((self.shapes() ^ self.old).is_empty())
+            refresh(**kwargs)
+
+        self.ed.invalidate()
+        node.visible = False
+        with mock.patch.object(self.ed, "refresh", side_effect=nested) as read:
+            self.mouse(-5.25, 0, motion=False)
+            read.assert_called_once_with(for_display=True)
+        self.assertEqual(hooks.area.points[-1], P(-5250, 0))
+        self.key(qt.Key_Return)
+        self.assertEqual((self.shapes() - self.old).bbox().right, -5250)
+        self.undo()
+
+    def test_hierarchy_switch(self):
+        """Do not send a deferred motion to another canvas or revive the old drawing on return."""
+        self.alignment_layer(child=True)
+        self.mode("path")
+        self.mouse(-17, 0)
+        self.mouse(-5.25, 0, click=False)
+        self.assertTrue(told(0))
+        with mock.patch.object(panel.tracking, "refresh", wraps=panel.tracking.refresh) as update:
+            self.view.max_hier_levels = 1
+            other = window.create_layout("TR-1um", 1)
+            try:
+                other.cell = other.layout().create_cell("OTHER")
+                gui.settle()
+                panel.tick()
+                self.assertFalse(hooks.ed or shown())
+            finally:
+                window.close_current_view()
+                gui.settle()
+                panel.tick()
+            update.assert_not_called()
+        self.assertTrue((self.shapes() ^ self.old).is_empty())
+
+    def test_alignment_before_click(self):
+        """Switching the layer back on restores the guide even before the first point."""
+        for tool in ("path", "box", "polygon"):
+            with self.subTest(tool=tool):
+                node = self.alignment_layer()
+                self.mode(tool)
+                self.mouse(-5.25, 0, click=False)
+                self.assertTrue(told(0))
+                node.visible = False
+                gui.settle()
+                self.assertFalse(told(0))
+                node.visible = True
+                gui.settle()
+                self.assertTrue(told(0))
+                self.mouse(-5.25, 0, motion=False)
+                self.assertEqual(hooks.area.points[0], P(-5000, 0))
+                self.key(qt.Key_Escape)
+                self.assertTrue((self.shapes() ^ self.old).is_empty())
+            self.doCleanups()
+
+    def test_layer_notifications(self):
+        """A real change to the candidates refreshes once, even if painting notifies the view again."""
+        node = self.alignment_layer()
+        self.mode("path")
+        self.mouse(-17, 0)
+        self.mouse(-5.25, 0, click=False)
+        self.assertEqual(self.end().x, -5000)
+        tracking = panel.tracking
+        refresh = tracking.refresh
+
+        def repaint():
+            if update.call_count == 1:
+                panel.net_focus.tick(force=True)  # Same mask, in the middle of refreshing it.
+            refresh()
+
+        with mock.patch.object(tracking, "refresh", side_effect=repaint) as update:
+            node.frame_color = 0xAB12CD
+            gui.settle()
+            self.key(qt.Key_H)  # Dim.
+            update.assert_not_called()
+            for count, x in ((1, -5250), (2, -5000)):
+                self.key(qt.Key_H)
+                panel.net_focus.tick(force=True)
+                self.assertEqual(update.call_count, count)
+                self.assertEqual(self.end().x, x)
+                self.assertEqual(told(0), x == -5000)
+            self.key(qt.Key_Escape)
+        self.assertTrue((self.shapes() ^ self.old).is_empty())
+
+    def test_visibility_after_click(self):
+        """Changing visibility between the last click and Enter must not add a segment."""
+        for free, repeat in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(free=free, repeat=repeat):
+                node = self.alignment_layer()
+                self.mode("path")
+                self.mouse(-17, 0)
+                if free:
+                    gui.ctrl(self.canvas, True)
+                    self.addCleanup(gui.pressed.__setitem__, 0, qt.NoModifier)
+                self.mouse(-5.25, 0)
+                if free:
+                    gui.ctrl(self.canvas, False)
+                last = hooks.area.points[-1]
+                self.assertEqual(last.x, -5250 if free else -5000)
+                node.visible = False
+                if repeat:
+                    self.mouse(-5.25, 0, click=False)
+                gui.settle()
+                node.visible = True
+                if repeat:
+                    self.mouse(-5.25, 0, click=False)
+                gui.settle()
+                self.key(qt.Key_Return)
+                (path,) = [s.path for s in self.top.shapes(self.index).each() if s.is_path()]
+                self.assertEqual(list(path.each_point())[-1], last)
+                self.undo()
+            self.doCleanups()
+
+    def test_previous_ctrl_click(self):
+        """Returning to the same pixel in another edit must not keep a previous Ctrl-click."""
+        for tool, at, y in (("move", (-18.5, -2.5), 9), ("partial", (-17, -2.5), 0)):
+            with self.subTest(tool=tool):
+                self.begin([WALL])
+                self.old = self.shapes()
+                self.addCleanup(gui.pressed.__setitem__, 0, qt.NoModifier)
+                point = at[0] + STOP - 5 * self.px, at[1] + y
+                for release_first in (False, True):
+                    self.view.clear_selection()
+                    self.grab(tool, at)
+                    self.mouse(*point, click=False)
+                    self.assertEqual(marks(), "1.4")
+                    gui.ctrl(self.canvas, True)
+                    self.assertEqual(marks(), "")
+                    if release_first:
+                        gui.ctrl(self.canvas, False)
+                        self.assertEqual(marks(), "1.4")
+                    (preview,) = hooks.move.final[2].values()
+                    self.mouse(*point, motion=False)
+                    if not release_first:
+                        gui.ctrl(self.canvas, False)
+                    drawn = self.shapes() - R(WALL)
+                    self.assertTrue((drawn ^ R(preview)).is_empty())
+                    if release_first:
+                        self.assertEqual(drawn.bbox().right, WALL.left - 1400)
+                    else:
+                        self.assertLess(drawn.bbox().right, WALL.left - 1400)
+                    self.undo()
+                self.doCleanups()
 
 
 if __name__ == "__main__":

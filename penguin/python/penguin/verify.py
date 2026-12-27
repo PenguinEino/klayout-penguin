@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run unmodified KLayout decks against immutable inputs; poll from Qt or wait in batch."""
 from datetime import datetime
-from functools import lru_cache
 import hashlib
 import json
 import errno
@@ -32,51 +31,71 @@ def verifier_env():
     return env
 
 
-@lru_cache(maxsize=1)
-def _version(executable, sha256):
-    # The Nix launcher is immutable. Probe once per launcher per process.
-    version = subprocess.check_output([executable, "-v"], env=verifier_env(),
-                                      text=True, timeout=30).strip()
-    if not version.startswith("KLayout "):
-        raise ValueError("Unknown KLayout version")
-    return version
+_version = None  # (absolute path, launcher digest, version), never a verification result.
 
 
 def verifier_identity():
+    return programs.finish(_identity())
+
+
+def _identity():
+    global _version
     launcher = programs.klayout()
     if not launcher:
         raise ValueError("Missing KLayout verifier")
     executable = str(Path(launcher).resolve(strict=True))
     sha = digest(executable)
-    return dict(executable=executable, sha256=sha, version=_version(executable, sha))
+    if _version is None or _version[:2] != (executable, sha):
+        run = yield [executable, "-v"], dict(env=verifier_env(), timeout=30)
+        run.check_returncode()
+        version = run.stdout.strip()
+        if not version.startswith("KLayout ") or digest(executable) != sha:
+            raise ValueError("Unknown KLayout version")
+        _version = executable, sha, version
+    return dict(executable=executable, sha256=sha, version=_version[2])
 
 
 def deck_sources(decks):
     """Track KLayout %include dependencies in addition to entry points."""
+    for path, _ in _deck_files(decks):
+        yield path
+
+
+def _deck_files(decks, locations=None):
+    """Sign the same bytes that select the next files to include."""
     seen = set()
     pending = list(decks)
     while pending:
-        path = pending.pop().resolve(strict=True)
+        source = pending.pop()
+        path = source.resolve(strict=True)
+        if locations is not None:
+            locations[source] = path  # A link can change while its original target stays intact.
         if path in seen:
             continue
         seen.add(path)
-        yield path
-        for name in re.findall(r"(?m)^\s*#\s*%include\s+([^\s]+)", path.read_text()):
+        raw = path.read_bytes()
+        yield path, raw
+        for name in re.findall(r"(?m)^\s*#\s*%include\s+([^\s]+)", raw.decode()):
             pending.append(path.parent / name)
 
 
-def write_snapshot(top, path):
+def _snapshot(top, path):
     options = pya.SaveLayoutOptions()
     options.gds2_write_timestamps = False
     top.write(str(path), options)
+    return snapshot.ordered(path.read_bytes())
+
+
+def write_snapshot(top, path):
     path = Path(path)
-    path.write_bytes(snapshot.ordered(path.read_bytes()))
-    return digest(path)
+    data = _snapshot(top, path)
+    path.write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
 
 
 def revision(top):
     with tempfile.TemporaryDirectory() as folder:
-        return write_snapshot(top, Path(folder) / "revision.gds")
+        return hashlib.sha256(_snapshot(top, Path(folder) / "revision.gds")).hexdigest()
 
 
 def _check_terminals(gds, project, omitted):
@@ -244,13 +263,7 @@ class Deck:
         # The group id is the Popen child's PID, which stays reserved until
         # wait() reaps it, so the signal cannot reach an unrelated group.
         for process in self.processes:
-            if process.returncode is None:
-                try:
-                    programs.stop_group(process)
-                except (ProcessLookupError, PermissionError):
-                    # Not a group leader, or a group Darwin is still reaping.
-                    if process.poll() is None:
-                        process.kill()
+            programs.stop_child(process)
         for process in self.processes:
             process.wait()
 
@@ -265,17 +278,25 @@ class Deck:
 
 
 class Job(Deck):
-    """DRC and LVS of one snapshot. LVS may run ahead, but nothing of it is read before DRC has ended well."""
+    """DRC and LVS of one snapshot. With defer, poll() also advances the verifier probe and fresh export.
+
+    LVS may run ahead, but nothing of it is read before DRC has ended well.
+    """
     record = "result.json"  # What the strict audit and Open saved results read.
 
-    def __init__(self, top, project, output_directory):
+    def __init__(self, top, project, output_directory, *, defer=False):
         tech = current(top)
         if tech is not current():
             raise ValueError(f"No official verification adapter for {tech.name}")
         if (os.environ.get("PDK") != tech.name or not os.environ.get("PDK_ROOT")
                 or not tech.drc_deck or not tech.lvs_deck):
             raise ValueError(f"Verification requires the {tech.name} Nix shell and decks")
-        self.project = self._reference(top, project, tech) if self.reads_schematic else None
+        self.project = None
+        if self.reads_schematic:
+            self._attached(top, project, tech)
+            if defer:
+                _readable(project)  # Refuse unsupported rows immediately, and check the fresh export again.
+            self.project = project if defer else programs.finish(self._reference(project))
         self.cell = top.name
         root = Path(output_directory).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
@@ -292,7 +313,8 @@ class Job(Deck):
         self.gds = directory / "layout.gds"
         self.layout_hash = write_snapshot(top, self.gds)
         pdk = Path(os.environ["PDK_ROOT"]) / tech.name
-        given, self.decks, self.params = [self.gds], [], []
+        self.decks, self.params = [], []
+        self.inputs = {str(self.gds): self.layout_hash}
         if "DRC" in self.checks:
             self.drc = directory / "drc.lyrdb"
             self.decks.append(pdk / tech.drc_deck)
@@ -300,44 +322,105 @@ class Job(Deck):
         if "LVS" in self.checks:
             self.lvs = directory / "lvs.lvsdb"
             self.spice = directory / "reference.spice"
-            self.spice.write_text(self.project["spice"], encoding="utf-8")
             self.manifest = directory / "verification-input.json"
-            self.manifest.write_text(json.dumps({"project": project, "terminals": schematic.process.SPICE_TERMINALS},
-                                                ensure_ascii=False, allow_nan=False), encoding="utf-8")
-            given += self.spice, self.manifest
+            proof = json.dumps({"project": project, "terminals": schematic.process.SPICE_TERMINALS},
+                               ensure_ascii=False, allow_nan=False).encode("utf-8")
+            if defer:
+                # The editor can change while we wait for Xschem. Compare its
+                # fresh export to the exact project submitted at the click.
+                self.project = json.loads(proof)["project"]
+            for path, data in ((self.spice, self.project["spice"].encode("utf-8")), (self.manifest, proof)):
+                path.write_bytes(data)
+                self.inputs[str(path)] = hashlib.sha256(data).hexdigest()
             self.decks.append(pdk / tech.lvs_deck)
             self.params.append(dict(circuit=self.spice, extracted=directory / "layout.extracted", report=self.lvs,
                                     **dict(tech.lvs_options)))
-        self.inputs = {str(f): digest(f) for f in (*given, *deck_sources(self.decks))}
-        self.tool = verifier_identity()
+        self._deck_locations = {}
+        for f, raw in _deck_files(self.decks, self._deck_locations):
+            self.inputs[str(f)] = hashlib.sha256(raw).hexdigest()
         self.commands, self.processes = [], []
         self.logs = [directory / f"{check.lower()}.log" for check in self.checks]
         self.result = None
         self.started = time.monotonic()
+        self.stage, self.process, self.waiting, self.drc_hash = 0, None, None, None
+        self._preparation = None
         try:
-            self._start(0)
-            if len(self.checks) > 1 and side_by_side():
-                self._start(1)
+            if defer:
+                self._preparation = programs.pending(self._prepare(defer))
+                self._advance()
+            else:
+                programs.finish(self._prepare(defer))
         except BaseException:
             self.cancel()  # Nobody else knows the first deck when the second cannot start.
             raise
-        self._watch(0)
 
     @staticmethod
-    def _reference(top, project, tech):
-        """The schematic as Xschem exports it now, if that is what the layout was drawn from."""
+    def _attached(top, project, tech):
         if project["pdk"] != tech.name or schematic.stale(project) or project.get("pending"):
             raise ValueError("Apply all schematic updates before verification")
         if top.name != project["cell"]:
             raise ValueError(f"LVS requires a top cell named {project['cell']!r}")
         schematic.validate_reference(project)
-        fresh = schematic.read(project["source"])
+
+    @staticmethod
+    def _reference(project):
+        """The schematic as Xschem exports it now, if that is what the layout was drawn from."""
+        fresh = yield from schematic.reading(project["source"])
         schematic.validate_reference(fresh)
         for k in ("spice", "ports", "devices", "blocks", "symbols", "header_symbol", "globals", "revision"):
             if project.get(k) != fresh.get(k):
                 raise ValueError(f"Schematic {k} differs from Xschem export. Reload before verifying.")
         _readable(fresh)
         return fresh
+
+    def _prepare(self, defer):
+        self.tool = yield from _identity()
+        self._check_inputs()
+        parallel = len(self.checks) > 1 and side_by_side()
+        if parallel:
+            # DRC is independent of the schematic. On the dock it can already
+            # run during export. Never launch LVS on an unconfirmed reference.
+            self._start(0)
+            self._watch(0)
+        if defer and self.reads_schematic:
+            self.project = yield from self._reference(self.project)
+            self._check_inputs()
+            if self.drc_hash and digest(self.drc) != self.drc_hash:
+                raise RuntimeError("DRC report changed during export")
+        if parallel:
+            self._start(1)
+        else:
+            self._start(0)
+            self._watch(0)
+
+    def _advance(self):
+        self.waiting, self.until = next(self._preparation, (None, None))
+
+    def cancel(self):
+        try:
+            if self._preparation is not None:
+                self._preparation.close()
+        finally:
+            super().cancel()
+
+    def check_deadline(self):
+        if self.waiting and time.monotonic() >= self.until:
+            self.cancel()
+            raise RuntimeError(f"Verification preparation timed out in {self.directory}")
+        if self.process:
+            super().check_deadline()
+
+    def ready(self):
+        """The dock need not read the manifest or refresh the window just to check a child's exit."""
+        if self.waiting and (self.waiting.poll() is not None or time.monotonic() >= self.until):
+            return True
+        if self.process is None:
+            return False
+        if time.monotonic() >= self.deadline:
+            return True
+        if self.waiting and self.drc_hash:
+            return False  # Already observed DRC finish during the export.
+        return self.process.poll() is not None
 
     def _start(self, stage):
         self._launch(self._command(self.decks[stage],
@@ -354,12 +437,26 @@ class Job(Deck):
         return self.checks[self.stage]
 
     def _outdated(self):
-        return self.project is not None and schematic.stale(self.project)
+        return (self.project is not None and schematic.stale(self.project)
+                or any(source.resolve(strict=True) != target for source, target in self._deck_locations.items()))
+
+    def _check_inputs(self):
+        if (self._outdated() or digest(self.tool["executable"]) != self.tool["sha256"]
+                or any(digest(f) != h for f, h in self.inputs.items())):
+            raise RuntimeError(f"Verification inputs changed. Outdated results in {self.directory}")
 
     def check_files(self, result):
         if self._outdated() or any(
                 digest(f) != h for group in ("input_sha256", "report_sha256") for f, h in result[group].items()):
             raise RuntimeError(f"Verification files changed before publication. Outdated results in {self.directory}")
+
+    def _finished(self):
+        status = self.process.poll()
+        if status is None:
+            return False
+        if status or not self.params[self.stage]["report"].is_file():
+            raise RuntimeError(f"Deck failed. See {self.log}")
+        return True
 
     def poll(self, validate=None):
         if self.cancelled:
@@ -367,19 +464,24 @@ class Job(Deck):
         if self.result:
             return self.result
         self.check_deadline()
-        status = self.process.poll()
-        if status is None:
+        if self.waiting:
+            # A large schematic can still be exporting after DRC ends.
+            # Bind its report now, before resuming the export or launching LVS.
+            if self.process and self.drc_hash is None and self._finished():
+                self.drc_hash = digest(self.drc)
+            if self.waiting.poll() is None:
+                return None
+            self._advance()
             return None
-        if status or not self.params[self.stage]["report"].is_file():
-            raise RuntimeError(f"Deck failed. See {self.log}")
-        if self._outdated() or any(digest(f) != h for f, h in self.inputs.items()):
-            raise RuntimeError(f"Verification inputs changed. Outdated results in {self.directory}")
+        if not self._finished():
+            return None
+        self._check_inputs()
         if self.stage + 1 < len(self.checks):
             if validate:
                 validate()
             if self.cancelled:
                 return None
-            self.drc_hash = digest(self.drc)
+            self.drc_hash = self.drc_hash or digest(self.drc)
             if len(self.processes) == 1:
                 self._start(1)
             self._watch(1)
@@ -452,7 +554,8 @@ def run(top, project, output_directory):
     job = Job(top, project, output_directory)
     try:
         while not job.poll():
-            time.sleep(.05)
+            if not job.ready():
+                time.sleep(.01)
         return job.result
     finally:
         job.cancel()

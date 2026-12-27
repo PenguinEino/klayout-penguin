@@ -31,6 +31,7 @@
 #include <QPainter>
 #include <QDockWidget>
 #include <QShortcut>
+#include <QScopedValueRollback>
 #include <QPrintDialog>
 #include <QFileInfo>
 #include <QDateTime>
@@ -71,6 +72,7 @@
 #include "dbInit.h"
 #include "edtConfig.h"
 #include "edtService.h"
+#include "edtEditorHooks.h"
 #include "laySession.h"
 #include "layApplication.h"
 #include "layVersion.h"
@@ -2097,7 +2099,25 @@ MainWindow::cm_grid_increase ()
 void
 MainWindow::cm_cancel ()
 {
-  cancel ();
+  auto view = current_view ();
+  if (m_cancel_phase == CancelPhase::Cancelling) {
+    return;
+  }
+  // Repeating Cancel from a completion callback has nothing to do in
+  // Select. A newly started drawing or paste is a separate operation.
+  const bool nested = m_cancel_phase == CancelPhase::Notifying;
+  if (nested && (! view || (view->mode () == lay::LayoutView::default_mode () && ! dragging (view)))) {
+    return;
+  }
+  QScopedValueRollback<CancelPhase> cancelling (m_cancel_phase, CancelPhase::Cancelling);
+  //  Only an explicit command. Finish cancelling before any listener can
+  //  start another operation, including a paste into this same view.
+  auto notify = edt::EditorHooks::prepare_cancel (view);
+  cancel_operations (! nested);
+  if (notify) {
+    m_cancel_phase = CancelPhase::Notifying;
+    notify ();
+  }
 }
 
 /**
@@ -2165,11 +2185,17 @@ MainWindow::rollback_transaction ()
 void
 MainWindow::cancel ()
 {
+  cancel_operations (true);
+}
+
+void
+MainWindow::cancel_operations (bool recover_transaction)
+{
   cancel_pending_paste ();
 
-  //  if any transaction is pending (this may happen when an operation threw an exception)
-  //  close transactions.
-  if (m_manager.transacting ()) {
+  //  Normally, close an abandoned transaction after an exception. A
+  //  callback is still running and owns any transaction it opened.
+  if (recover_transaction && m_manager.transacting ()) {
     m_manager.commit ();
   }
 
@@ -2826,8 +2852,10 @@ MainWindow::cm_new_layout ()
     lay::LayoutView *mp_view = (m_new_layout_current_panel && current_view ()) ? current_view () : view (create_view ());
 
     unsigned int ci = mp_view->add_layout (handle.release (), true);
-    mp_view->cellview_ref (ci).set_cell (new_ci);
+    lay::CellViewRef cv = mp_view->cellview_ref (ci);
+    cv.set_cell (new_ci);
     mp_view->zoom_box_and_set_hier_levels (db::DBox (-0.5 * s_new_cell_window_size, -0.5 * s_new_cell_window_size, 0.5 * s_new_cell_window_size, 0.5 * s_new_cell_window_size), std::make_pair (0, 1));
+    new_layout_event (cv, new_ci);
 
   }
 }

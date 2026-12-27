@@ -141,7 +141,7 @@ def _faults(hooks, net, adds):
     return list(_stopping(hooks, faults))
 
 
-def _fits(hooks, net, adds):
+def _fits(hooks, net, adds, unions=None):
     """Without any of _faults(). Most places of a search have one, so the cheap and likely reasons come first."""
     ed, work = hooks.ed, hooks.work
     drc = ed.mode != "Post Edit"
@@ -159,7 +159,7 @@ def _fits(hooks, net, adds):
     if stopped(faults):
         return False
     if drc and not invalid:
-        for fault in work.new_faults(adds):
+        for fault in work.new_faults(adds, unions):
             if stopped([fault]):
                 return False
             faults.append(fault)
@@ -189,7 +189,7 @@ def _reaching(path, reach):
     return pya.Region(longest.polygon()).sized(2)  # Also what the grid makes of a slanted outline.
 
 
-def _blocked(hooks, kind, net, p, reach, wire):
+def _blocked(hooks, kind, net, places, wire):
     """Places that surely fail against metal of another net, or beside any metal that ``wire`` cannot join.
 
     Only parallel edges count for the clearance. Corners and everything else
@@ -200,7 +200,7 @@ def _blocked(hooks, kind, net, p, reach, wire):
         if k not in work.tech.routing:
             continue
         space = work.rules[k].space if hooks.ed.stops_drawing else 0
-        window = pya.Box(p, p).enlarged(reach + half + space)
+        window = places.enlarged(half + space)
         foreign, others = pya.Region(), pya.Region()
         for s in work._index[k].each_touching(window):
             if work.probe(k, s.polygon.point_hull(0)) - {net}:
@@ -266,7 +266,8 @@ def _search(hooks, kind, path, steps, reach, left, *, same_islands):
     adds = _additions(hooks, kind, path)
     before = {k: snap_contacts.contacts(work, k, region) for k, region in adds.items()}
     *_, p = path.each_point()
-    blocked = [poly for poly in _blocked(hooks, kind, net, p, reach, _reaching(path, reach)).each()]
+    places = pya.Box(p, p).enlarged(reach)
+    blocked = [poly for poly in _blocked(hooks, kind, net, places, _reaching(path, reach)).each()]
     for q in _candidates(hooks, kind, path, adds, steps, reach):
         if any(poly.inside(q) for poly in blocked):
             continue
@@ -326,10 +327,12 @@ def _back(hooks, kind, path, steps):
         return None
     ux, uy = (d.x > 0) - (d.x < 0), (d.y > 0) - (d.y < 0)
     pitch, length = max(steps), max(abs(d.x), abs(d.y))
+    # A loose wire can acquire a different owner at each landing.
+    unions = {} if net != path_walk.LOOSE else None
 
     def legal(n):
         moved = _moved(path, pya.Point(b.x + n * ux, b.y + n * uy))
-        return moved is not None and _fits(hooks, net, _additions(hooks, kind, moved))
+        return moved is not None and _fits(hooks, net, _additions(hooks, kind, moved), unions)
 
     # The hand goes on along the same line. Only the part of it that is new has to be tried.
     key = [kind, hooks.layer, net, path.width, [(p.x, p.y) for p in points[:-1]], ux, uy, pitch]
@@ -346,8 +349,9 @@ def _back(hooks, kind, path, steps):
         hooks.via_back = key, hooks.work, away, length
         return away and pya.Point(a.x - away * ux, a.y - away * uy)
 
-    # Most of the way is out at once. The rest needs the full check.
-    blocked = _blocked(hooks, kind, net, b, length, _reaching(path, 0))
+    # Only a landing on this segment can be tried. _blocked expands
+    # its box by the landing half-width and spacing on each layer.
+    blocked = _blocked(hooks, kind, net, pya.Box(a, b), _reaching(path, 0))
     free = pya.Edges([pya.Edge(b, a)]) - blocked
     notches = _notches(hooks, kind, net, a, b, pitch)
     left = budget.Budget(SEARCH_LIMIT)

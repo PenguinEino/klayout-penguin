@@ -66,12 +66,6 @@ public:
   std::unique_ptr<DeferredPaste> paste;
   db::DPoint start;
   bool moved;
-  //  One mouse move arrives several times: for the grab, the active mode and the background.
-  //  The last answer stands until the background delivery. An edit ends the paste itself.
-  bool placed = false;
-  db::DPoint placed_at;
-  unsigned int placed_buttons = 0;
-  db::DTrans placement;
   //  the drag was started with the button down and ends when it is released
   bool held;
 };
@@ -115,7 +109,6 @@ MoveService::start_paste (std::unique_ptr<DeferredPaste> paste, bool transient)
   mp_editables->clear_previous_selection ();
   service->start = drag_origin (paste->bbox ());
   service->moved = false;
-  service->placed = false;
   service->paste = std::move (paste);
   set_cursor (lay::Cursor::size_all);
   begin_drag (transient);
@@ -370,13 +363,7 @@ MoveService::mouse_move_event (const db::DPoint &p, unsigned int buttons, bool p
     if (auto paste = deferred_paste ()) {
       auto service = static_cast<PlacementMoveService *> (this);
       service->moved = true;
-      if (! service->placed || service->placed_at != p || service->placed_buttons != buttons) {
-        service->placement = paste->move (service->start, p, ac_from_buttons (buttons), db::DFTrans ());
-        service->placed_at = p;
-        service->placed_buttons = buttons;
-      }
-      service->placed = prio;
-      pmv = std::make_pair (0, service->placement);
+      pmv = std::make_pair (0, paste->move (service->start, p, ac_from_buttons (buttons), db::DFTrans ()));
     } else {
       pmv = mp_editables->move (p, ac_from_buttons (buttons));
     }
@@ -420,7 +407,6 @@ MoveService::mouse_click_event (const db::DPoint &p, unsigned int buttons, bool 
     if (auto paste = deferred_paste ()) {
       auto service = static_cast<PlacementMoveService *> (this);
       service->moved = true;
-      service->placed = false;
       paste->move (service->start, p, ac_from_buttons (buttons), rotate);
     } else {
       mp_editables->move_transform (p, rotate, ac_from_buttons (buttons));

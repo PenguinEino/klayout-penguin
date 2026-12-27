@@ -504,6 +504,11 @@ private:
   std::set<std::pair<int, int> > m_layer_focus;
   unsigned int m_layer_focus_percent;
 
+public:
+  // Focus is transient, so it does not emit a layer properties change.
+  tl::Event layers_hidden_event;
+
+private:
   void apply_spotlight (const lay::Viewport &vp, tl::PixelBuffer &image) const;
 
   virtual void key_event (unsigned int key, unsigned int buttons);

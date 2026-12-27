@@ -76,9 +76,20 @@ class DevicePlace(unittest.TestCase):
         self.view.zoom_box(self.box + D(self.home[0] - 9, self.home[1] - 9, self.home[0] + 9, self.home[1] + 9))
         rate.gui.settle()
         self.view.switch_mode("move")
+        offset = self.pointer_offset(self.home)
         self.click(*self.home)
         self.view.zoom_box(self.box)
         rate.gui.settle()
+        return offset
+
+    def pointer_offset(self, start):
+        """Where send() can actually press, in the view used for the grab."""
+        view = self.view.viewport_trans()
+        scale = self.view.viewport_width() / self.canvas.width
+        intended = pya.DPoint(*start)
+        pixel = view * intended
+        at = pya.DPoint(round(pixel.x / scale) * scale, round(pixel.y / scale) * scale)
+        return view.inverted() * at - intended
 
     def hover(self, x, y):
         """The place of the device in micron, and that of the pointer on the grid."""
@@ -408,13 +419,36 @@ class DevicePlace(unittest.TestCase):
 
     def test_copies(self):
         """A copy of a device, alone or with a wire, rests beside its original as another device would. It lands where it is shown."""
-        points = [(8 + x, y) for x in (-.6, -.3, 0, .3, .9) for y in (-.78, -.26, .26, .9)] + [(.3, 7 + y) for y in (-.4, 0, .3)]
+        points = [(8 + x, y) for x in (-.6, -.3, 0, .3, .9) for y in (-.78, -.26, .26, .9)]
+        points += [(.3, 6.6), (.3, 6.65), (.3, 7), (.3, 7.3)]
+
+        # Native Move rounds the displacement from the press. Copy starts at a different
+        # pixel in a different view. Ask for, and check, exactly the same grid point.
+        def grid(p):
+            return pya.DPoint(*(round(v / STEP) * STEP for v in p))
+
+        def aim(p, offset):
+            target = grid(p) + offset
+            return target.x, target.y
+
+        def check_input(p, start, wire=False):
+            origin = pya.DPoint(*start).to_itype(self.layout.dbu)
+            actual = origin + hooks.move.placed[0][0]
+            self.assertEqual(actual, grid(p).to_itype(self.layout.dbu), p)
+            if p in ((.3, 6.6), (.3, 6.65)):
+                snap = p == (.3, 6.65)
+                self.assertEqual(bool(hooks.move.devices.held), snap)
+                self.assertEqual(self.dimensions(), ["1.4" if wire else "1.2"] if snap else [])
+                shown = origin + pya.ICplxTrans.from_s(next(iter(hooks.move.applied))).disp
+                self.assertEqual(shown, grid((0, 7) if snap else p).to_itype(self.layout.dbu))
+
         fixed = dict(M3=(0, 0), TP=(-14, 2))
         self.start("M2", (30, 14), fixed, (), D(-22, -18, 24, 20))
-        self.grab()
+        offset = self.grab()
         rows = []
         for p in points:
-            got, _ = self.agree(p)
+            got, _ = self.agree(aim(p, offset))
+            check_input(p, self.home)
             held = hooks.move.devices.held
             rows.append((got, held and (set(held.rules), set(held.lines)), self.dimensions()))
         self.view.cancel()
@@ -436,11 +470,13 @@ class DevicePlace(unittest.TestCase):
                     self.assertEqual(len(self.view.object_selection), 1 + wire)
                     if name == "cm_paste_interactive":
                         window.call_menu("cm_copy")
+                    offset = self.pointer_offset((0, 0))
                     self.send(pya.QEvent.MouseMove, 0, 0)
                     window.call_menu(name)
                     rate.gui.settle()
                     for p, (place, kept, values) in zip(points, rows):
-                        self.send(pya.QEvent.MouseMove, *p)
+                        self.send(pya.QEvent.MouseMove, *aim(p, offset))
+                        check_input(p, (0, 0), wire)
                         held = hooks.move.devices.held
                         now = held and (set(held.rules), set(held.lines))
                         if not wire:
@@ -451,10 +487,12 @@ class DevicePlace(unittest.TestCase):
                             holds = held and (axis in held.rules or axis in held.lines)
                             if holds and wire and axis in held.lines:
                                 continue  # The wire has lines of its own.
-                            self.assertAlmostEqual(a, b, delta=1e-6 if holds else .11, msg=(p, panel.status.text))
-                    self.send(pya.QEvent.MouseMove, 8.3, .3)
+                            self.assertAlmostEqual(a, b, delta=1e-6, msg=(p, panel.status.text))
+                    land = aim((8.3, .3), offset)
+                    self.send(pya.QEvent.MouseMove, *land)
+                    check_input((8.3, .3), (0, 0), wire)
                     self.assertEqual(self.dimensions(), ["1.4"], panel.status.text)
-                    self.click(8.3, .3)
+                    self.click(*land)
                     rate.gui.settle()
                     after = self.devices()
                     self.assertEqual(sorted((after - before[0]).elements()), [(8., 0.)], panel.status.text)

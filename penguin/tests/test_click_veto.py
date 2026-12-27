@@ -357,6 +357,15 @@ class PolygonVeto(ClickVeto):
         self.accept((-12, -3.5), (-12, -1), (-16, -1), (-16, -3))
         self.refuse((18, -2.5), "M1.S1 space")
         self.refuse((18, -3), "M1.S1 space 1 < 1.4 µm")
+        # This clears B but cuts across the first edge at (-12, -3.118).
+        self.refuse((18, -4), "crosses itself")
+        self.key(qt.Key_Escape)
+        # The same three attempts without that crossing. Only the last
+        # one clears B and may be clicked.
+        self.polygon()
+        self.accept((-12, -2.5), (-12, -1), (-16, -1), (-16, -3))
+        self.refuse((18, -2.5), "M1.S1 space")
+        self.refuse((18, -3), "M1.S1 space 1 < 1.4 µm")
         self.accept((18, -4))
         self.key(qt.Key_Escape)
 

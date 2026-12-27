@@ -90,32 +90,33 @@ def _local_anchors(top, project):
 
 
 def _hierarchy_anchors(cell, project, cache, fixed_labels=None):
-    # Reuse local geometry across repeated placements. Resolve local ownership
-    # separately for every occurrence, including array members and reflections.
-    key = cell.cell_index(), id(project)
-    if key not in cache:
-        cache[key] = tuple(_local_anchors(cell, project))
-    yield from cache[key]
+    yield from _local_anchors(cell, project)
     blocks = {b["name"]: b for b in project.get("blocks", [])} if project else {}
     ordinal = {}
     for inst in cell.each_inst():
         if inst.prop_id and (tagged := taps.identity(inst)):
             yield taps.witness(inst, tagged)
             continue
-        block = blocks.get(schematic.instance_name(inst))
-        child = inst.cell
-        if child.is_library_cell() or child.is_pcell_variant():
-            continue
-        items = tuple(_hierarchy_anchors(child, block and block["project"], cache))
+        # Only the anchors in the child's coordinates are shared. An array
+        # element or mirrored copy still has its own transform and net names.
+        block = blocks.get(schematic.instance_name(inst)) if blocks else None
+        spec = block and block["project"]
+        key = inst.cell_index, id(spec)
+        if key not in cache:
+            child = inst.cell
+            cache[key] = (() if child.is_library_cell() or child.is_pcell_variant()
+                          else tuple(_hierarchy_anchors(child, spec, cache)))
+        items = cache[key]
         if not items:
             continue
+        name = inst.cell.name
         bindings = fixed_labels.get(inst.property(schematic._ID), {}) if fixed_labels else {}
         for trans in inst.cell_inst.each_cplx_trans():
-            n = ordinal.get(child.name, 0)
-            ordinal[child.name] = n + 1
+            n = ordinal.get(name, 0)
+            ordinal[name] = n + 1
             for a in items:
                 net = (schematic._parent_net(block, a.net) if block else
-                       f"{child.name}[{n}]/{a.net}")
+                       f"{name}[{n}]/{a.net}")
                 if bindings and a.layer == schematic.process.PORT_LAYER and a.label == "label." + a.net:
                     net = bindings.get((a.net, a.point), net)
                 yield Anchor(net, a.layer, trans * a.point, a.label)
@@ -313,6 +314,8 @@ class Guard(pya.EditorCheck):
     def __init__(self, owner):
         super().__init__()
         self.owner = owner
+        self.edit_number = 0  # Two independent transactions can reject exactly the same geometry.
+        self.pending_cancel = None
         self.internal_child = None
         self.pending_internal = False
         self.wires = self.next_wires = None  # What Keep connected has to redraw
@@ -353,12 +356,27 @@ class Guard(pya.EditorCheck):
         ed = self.owner
         return not ed.view._destroyed() and (ed.protect or self.internal_child is not None)
 
+    def _sync_cancel(self):
+        # A Cancel observer may edit or replay history before the dock's
+        # observer runs. Give the old drawing one chance to withdraw its
+        # own message while its edit number and fault are still intact.
+        if self.pending_cancel is None:
+            return
+        pending, self.pending_cancel = self.pending_cancel, None
+        try:
+            sync = pending()
+            if sync:
+                sync(self)
+        except Exception:
+            pass  # A stale overlay must never interfere with the check.
+
     def history(self, before, undo):
         # A history item may change the schematic revision. Inspect those
         # actual endpoints without publishing a tentative project to the UI.
         ed = self.owner
         try:
             if before:
+                self._sync_cancel()
                 if ed._protection is not None and ed.guard is self:
                     ed._protection.prepared = True
                 self.history_settings = ed.protect, ed.mode
@@ -434,6 +452,8 @@ class Guard(pya.EditorCheck):
                 ed.invalidate()
 
     def before_edit(self):
+        self._sync_cancel()
+        self.edit_number += 1
         Guard.culprit = None
         self.wires, self.next_wires = self.next_wires, None
         self.final_context = None

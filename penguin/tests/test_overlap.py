@@ -254,6 +254,223 @@ class Overlap(unittest.TestCase):
         self.attach(pya.DBox(-12, -12, 12, 12))
         self.point = pya.DPoint(1, .5)
 
+    def test_first_layer_notification(self):
+        """Opening Properties immediately after creating M1 must keep its selection."""
+        self.plain()
+        obj = pya.ObjectInstPath()
+        obj.cv_index, obj.top = self.view.active_cellview_index, self.top.cell_index()
+        obj.shape = self.put(self.top, "M1", B(0, 0, 4000, 4000))
+        obj.layer = self.layout.find_layer(*editor.LAYERS["M1"])
+        self.view.add_missing_layers()
+        self.view.object_selection = [obj]
+        observed = []
+
+        def changed():
+            observed.append((obj.layer in self.view.visible_layer_indices(obj.cv_index),
+                             self.view.selection_size()))
+
+        self.view.on_layer_list_changed += changed
+        try:
+            settle()
+        finally:
+            self.view.on_layer_list_changed -= changed
+        self.assertTrue(observed)
+        self.assertEqual(set(observed), {(True, 1)})
+        self.assertEqual(self.view.object_selection, [obj])
+
+    def partial_text(self, span=32):
+        """Use a mouse position representable on both standard and HiDPI canvases."""
+        self.view.add_missing_layers()
+        self.view.max_hier()
+        self.show(pya.DBox(-span, -span, span, span))
+        self.view.switch_mode("partial")
+        settle()
+        vp = self.view.viewport_trans()
+        scale = self.view.viewport_width() / self.canvas.width
+        center = pya.DPoint(self.canvas.width // 2, self.canvas.height // 2)
+        self.at = vp.inverted() * (center * scale)
+        self.pixel = 1 / vp.mag
+        self.info = pya.TextInfo(self.view)
+        self.info.border = 0
+
+    def text_edge(self, label, side, offset):
+        box = self.info.bbox(label.dtext)
+        self.assertGreater(box.width(), 0)
+        edge = pya.DPoint(getattr(box, side) - offset * self.pixel, box.center().y)
+        label.text_trans = T((self.at - edge).to_itype(self.layout.dbu)) * label.text_trans
+        settle()
+        placed = self.info.bbox(label.dtext)
+        self.assertAlmostEqual((getattr(placed, side) - self.at.x) / self.pixel, offset, delta=.05)
+        return placed
+
+    def test_partial_on_last_text_pixel(self):
+        """Partial catches the last pixel of a label and leaves the next one alone."""
+        self.plain()
+        label = self.put(self.top, "M1", pya.Text("Y", T()), labels=True)
+        self.partial_text()
+        for gap, expected in ((.75, 0), (.55, 0), (.45, 1), (.25, 1)):
+            self.text_edge(label, "right", -gap)
+            self.click(self.at)
+            self.assertEqual(self.view.selection_size(), expected)
+            self.view.cancel()
+            self.view.clear_selection()
+
+    def adjacent_text(self, nested, *, extra=0, direct_first=False, missed=False):
+        self.plain()
+        owners = [(self.top, "M1"), (self.top, "M1")]
+        if nested:
+            child = self.layout.create_cell("CHILD")
+            self.top.insert(pya.CellInstArray(child.cell_index(), T()))
+            owners[0] = child, "M1" if extra else "M2"
+        if direct_first:
+            owners.reverse()
+        left = self.put(*owners[0], pya.Text("LEFT", T()), labels=True)
+        right = self.put(*owners[1], pya.Text("Y", T()), labels=True)
+        # The top cell is scanned before the child, even for distant labels.
+        layer = self.layout.layer(*editor.LABELS["M1"])
+        for i in range(extra):
+            self.top.shapes(layer).insert(pya.Text("I", T(8000 + 200 * (i % 100), -16000 + 300 * (i // 100))))
+        self.partial_text()
+        a = self.text_edge(left, "right", .1)
+        b = self.text_edge(right, "left", .35)
+        self.assertLess(a.right, b.left)
+        self.assertTrue(a.contains(self.at))
+        self.assertFalse(b.contains(self.at))
+
+        def positions():
+            return {s.text_string: s.text_trans for cell, key in owners
+                    for s in cell.shapes(self.layout.layer(*editor.LABELS[key])).each() if s.text_string != "I"}
+
+        before = positions()
+        if missed:
+            self.view.transaction("Distant label")
+            self.top.shapes(layer).insert(pya.Text("I", T(-20000, 20000)))
+            self.view.commit()
+            window.cm_undo()
+            settle()
+            manager = window.manager()
+            self.assertTrue(manager.has_redo())
+            self.assertEqual(self.view.mode_name(), "partial")
+            history = self.history(), manager.transaction_for_undo(), manager.transaction_for_redo()
+            self.click(self.at)
+            self.assertEqual(self.view.selection_size(), 0)
+            self.assertFalse(self.view.is_transacting())
+            self.assertEqual(positions(), before)
+            self.assertEqual((self.history(), manager.transaction_for_undo(), manager.transaction_for_redo()), history)
+            return
+        self.click(self.at)
+        self.assertEqual(self.view.selection_size(), 1)
+        self.click(self.at + pya.DVector(5, -3))
+        after = positions()
+        window.cm_undo()
+        settle()
+        self.assertEqual(positions(), before)
+        self.assertNotEqual(before["LEFT"], after["LEFT"])
+        self.assertEqual(before["Y"], after["Y"])
+
+    def test_partial_adjacent_label(self):
+        """A label under the pointer wins over another with a closer origin."""
+        self.adjacent_text(False)
+
+    def test_partial_adjacent_child_label(self):
+        """A direct hit on another layer in a child also beats the last pixel."""
+        self.adjacent_text(True)
+
+    def test_partial_near_search_limit(self):
+        self.adjacent_text(True, extra=9980)
+
+    def test_partial_interrupted_before_direct_hit(self):
+        """An incomplete search must not pick the top label instead of the unvisited child."""
+        self.adjacent_text(True, extra=10020, missed=True)
+
+    def test_partial_interrupted_after_direct_hit(self):
+        """A direct hit already found in the top cell remains valid."""
+        self.adjacent_text(True, extra=10020, direct_first=True)
+
+    def test_partial_hidden_text(self):
+        self.plain()
+        label = self.put(self.top, "M1", pya.Text("Y", T()), labels=True)
+        self.partial_text()
+        for key in ("text-visible", "text-point-mode"):
+            self.addCleanup(self.view.set_config, key, self.view.get_config(key))
+        self.view.set_config("text-visible", "false")
+        for offset in (-.25, 1):
+            self.text_edge(label, "right", offset)
+            self.click(self.at)
+            self.assertEqual(self.view.selection_size(), 0)
+        label.text_trans = T(self.at.to_itype(self.layout.dbu) - P())
+        self.view.set_config("text-point-mode", "true")
+        settle()
+        self.click(self.at)
+        self.assertEqual(self.view.selection_size(), 0)
+        self.view.set_config("text-visible", "true")
+        settle()
+        self.click(self.at)
+        self.assertEqual(self.view.selection_size(), 1)
+        self.view.cancel()
+
+    def test_partial_visible_box_with_hidden_label(self):
+        self.plain()
+        label = self.put(self.top, "M1", pya.Text("Y", T()), labels=True)
+        self.put(self.top, "M2", B(-10000, -10000, 0, 0))
+        self.partial_text()
+        self.text_edge(label, "right", 1)
+        self.addCleanup(self.view.set_config, "text-visible", self.view.get_config("text-visible"))
+        self.view.set_config("text-visible", "false")
+        settle()
+
+        def snapshot():
+            return tuple(str(self.top.bbox(self.layout.layer(*table[layer])))
+                         for table, layer in ((editor.LAYERS, "M2"), (editor.LABELS, "M1")))
+
+        before = snapshot()
+        self.click(self.at)
+        self.assertEqual(self.view.selection_size(), 1)
+        self.click(self.at + pya.DVector(5, 3))
+        after = snapshot()
+        window.cm_undo()
+        settle()
+        self.assertEqual(snapshot(), before)
+        self.assertNotEqual(after[0], before[0])
+        self.assertEqual(after[1], before[1])
+
+    def test_partial_diagonal_label(self):
+        """Inverting a label's enclosing rectangle would admit points over a pixel away."""
+        self.plain()
+        child = self.layout.create_cell("CHILD")
+        label = self.put(child, "M1", pya.Text("Y", T()), labels=True)
+        inst = self.top.insert(pya.CellInstArray(child.cell_index(), pya.ICplxTrans(1, 45, False, 0, 0)))
+        self.partial_text()
+        box = self.info.bbox(inst.dcplx_trans * label.dtext)
+        for gap, expected in ((1.05, 0), (.45, 1)):
+            corner = pya.DPoint(box.right + gap * self.pixel, box.bottom + .12 * self.pixel)
+            disp = (self.at - corner).to_itype(self.layout.dbu)
+            inst.cplx_trans = pya.ICplxTrans(1, 45, False, disp.x, disp.y)
+            settle()
+            right = self.info.bbox(inst.dcplx_trans * label.dtext).right
+            self.assertAlmostEqual((self.at.x - right) / self.pixel, gap, delta=.05)
+            self.click(self.at)
+            self.assertEqual(self.view.selection_size(), expected)
+        self.view.cancel()
+
+    def test_partial_high_zoom_label(self):
+        """Even a database unit wider than one pixel must not extend the catch radius."""
+        self.plain()
+        label = self.put(self.top, "M1", pya.Text("Y", T()), labels=True)
+        self.partial_text(span=.18)
+        self.assertGreater(self.layout.dbu, 2 * self.pixel)
+        box = self.info.bbox(label.dtext)
+        # Pan the view to place the pointer without rounding to the database grid.
+        aim = pya.DPoint(box.right + self.pixel, box.center().y)
+        self.view.zoom_box(self.view.box().moved(aim - self.at))
+        settle()
+        vp = self.view.viewport_trans()
+        scale = self.view.viewport_width() / self.canvas.width
+        x = round((vp * aim).x / scale) * scale
+        self.assertAlmostEqual(x - (vp * self.info.bbox(label.dtext)).right, 1, delta=.05)
+        self.click(aim)
+        self.assertEqual(self.view.selection_size(), 0)
+
     def test_escape_shift_and_single(self):
         self.stack()
         before = self.history()
@@ -279,6 +496,109 @@ class Overlap(unittest.TestCase):
         self.assertIn("ありません", panel.status.text)
         self.assertEqual(self.selected(), kept)
         self.assertEqual(self.history(), before)
+
+    def test_layer_tab_while_open(self):
+        self.stack()
+        self.view.insert_layer_list(1)
+        self.view.current_layer_list = 0
+        self.ask(self.point)
+        self.assertTrue(self.is_open())
+        row = picker.rows[0]
+        self.view.current_layer_list = 1
+        self.assertFalse(picker.rows or self.is_open())
+        picker.accept(row)  # A queued action of the old tab.
+        self.assertFalse(self.view.has_selection())
+
+    def during_clear(self, choose, change, *, hover=False):
+        """Change the drawing while the picker releases the previous object."""
+        seen = []
+        event = self.view.on_transient_selection_changed if hover else self.view.on_selection_changed
+        selected = self.view.has_transient_object_selection if hover else self.view.has_selection
+
+        def cleared():
+            if not seen and not selected():
+                seen.append(True)
+                change()
+
+        event += cleared
+        try:
+            choose()
+        finally:
+            event -= cleared
+        self.assertTrue(seen)
+        self.assertFalse(self.view.has_selection())
+        self.assertFalse(picker.rows or self.is_open())
+
+    def test_hide_while_opening(self):
+        """The objects found before clearing the hover must not reappear as a menu."""
+        self.stack()
+        self.view.insert_layer_list(1)
+        self.view.current_layer_list = 0
+        self.current("CO")
+        self.mouse(ev.MouseMove, self.point)
+        wait(300)
+        self.assertTrue(self.view.has_transient_object_selection())
+        self.during_clear(window.menu().action(ACTION).trigger, lambda: setattr(self.view, "current_layer_list", 1),
+                          hover=True)
+
+    def test_hide_while_correcting_click(self):
+        """The native pick is M2. The current layer takes priority until it is hidden."""
+        square = B(-5000, -5000, 5000, 5000)
+        self.boxes(*[(layer, square) for layer in ("M1", "M2", "WN", "AN")], current="AN")
+        node = self.view.current_layer.current()
+        self.during_clear(lambda: self.click(pya.DPoint(1, .5)), lambda: setattr(node, "visible", False))
+        self.assertFalse(node.visible)
+
+    def test_switch_view_while_choosing(self):
+        self.stack()
+        other = window.create_layout("TR-1um", 1)
+        self.addCleanup(window.close_current_view)
+        other.cell = other.layout().create_cell("OTHER")
+        second = window.current_view()
+        window.select_view(window.index_of(self.view))
+        self.show(pya.DBox(-12, -12, 12, 12))
+        self.click(pya.DPoint(8, 0))
+        self.ask(self.point)
+        self.assertTrue(self.is_open() and self.view.has_selection())
+        self.during_clear(lambda: self.item(0, click=True), lambda: window.select_view(window.index_of(second)))
+        self.assertEqual(window.current_view(), second)
+        self.assertFalse(second.has_selection())
+
+    def test_switch_cellview_while_choosing(self):
+        def choose():
+            self.ask(pya.DPoint(8, 0))
+            self.assertEqual(self.view.active_cellview_index, 1)
+            # The hierarchy panel takes focus on a cellview switch. Before
+            # returning it to the canvas, check all cellviews for stale picks.
+            self.assertEqual([p.cv_index for p in self.view.object_selection], [])
+            self.assertEqual(self.view.selection_size(), 0)
+            window.activateWindow()  # Offscreen can forget the active window after a popup.
+            self.canvas.setFocus()
+            settle()
+            self.assertTrue(self.canvas.hasFocus())
+
+        self.stack()
+        other = window.create_layout("TR-1um", 2)
+        other.cell = other.layout().create_cell("OTHER")
+        self.view.active_cellview_index = 0
+        self.show(pya.DBox(-12, -12, 12, 12))
+        self.view.object_selection = [overlap.candidates(self.view, self.point)[0].path]
+        self.during_clear(choose, lambda: setattr(self.view, "active_cellview_index", 1))
+        self.assertEqual(self.view.active_cellview_index, 1)
+
+    def test_replace_ruler_and_image(self):
+        """Replacing the selection with W still removes the native overlays from it."""
+        self.stack()
+        ruler = pya.Annotation()
+        ruler.p1, ruler.p2 = pya.DPoint(3, 5), pya.DPoint(6, 7)
+        self.view.insert_annotation(ruler)
+        self.view.insert_image(pya.Image(2, 2, pya.DCplxTrans(1, 0, False, 3, 5), [0., 1., 0., 1.]))
+        window.call_menu("cm_select_all")
+        self.view.clear_object_selection()
+        self.assertEqual(self.view.selection_size(), 2)
+        self.ask(pya.DPoint(8, 0))
+        self.assertEqual(self.view.selection_size(), 1)
+        self.assertEqual(self.layers(), (False, ["M1"]))
 
     def test_changes_while_open(self):
         self.stack()

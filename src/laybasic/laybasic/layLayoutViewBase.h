@@ -1941,6 +1941,14 @@ public:
   unsigned int layer_focus () const;
 
   /**
+   *  @brief True if a layer is visible through both the layer tree and the canvas focus
+   */
+  bool is_layer_visible (const lay::LayerProperties &layer) const;
+
+  /** @brief Layout layers displayed in this cellview */
+  std::vector<int> visible_layer_indices (unsigned int cv_index) const;
+
+  /**
    *  @brief Gets the canvas object (where the layout is drawn and view objects are placed)
    */
   lay::LayoutCanvas *canvas ()

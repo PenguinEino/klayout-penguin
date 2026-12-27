@@ -208,6 +208,55 @@ class History(unittest.TestCase):
         self.assertIsNotNone(self.layout.cell("CLIPPED"))
         self.history(False, False)
 
+    def test_empty_selection_preserves_redo(self):
+        """Without a guard even opening an empty transaction discards the next edit."""
+        for command in ("cm_cut", "cm_delete"):
+            with self.subTest(command=command):
+                self.prepare(attach=False)
+                self.assertFalse(self.view.has_selection() or self.view.has_transient_object_selection())
+                window.call_menu(command)
+                self.rejected()  # Redo restores the exact shapes of Seed D, then Undo removes them.
+
+                self.view.select_all()
+                self.assertTrue(self.view.has_selection())
+                window.call_menu(command)
+                self.assertTrue(self.top.is_empty())
+                self.accepted()  # A real removal replaces Seed D in the history.
+                self.doCleanups()
+
+    def test_selection_cleared_on_open(self):
+        """Starting an edit may itself remove all targets before the first operation."""
+        self.prepare(attach=False)
+        opened, checked = [], []
+
+        class Clear(pya.EditorCheck):
+            def before_edit(check):
+                opened.append(self.view.selection_size())
+                self.view.clear_selection()
+
+            def validate(check, description):
+                checked.append(description)
+                return True
+
+        guard = Clear()
+        manager = window.manager()
+        for command in ("cm_cut", "cm_delete"):
+            with self.subTest(command=command):
+                self.view.select_all()
+                count = self.view.selection_size()
+                self.assertGreater(count, 0)
+                guard.watch(self.layout)
+                try:
+                    window.call_menu(command)
+                finally:
+                    guard.detach()
+                self.assertEqual(opened, [count])
+                opened.clear()
+                self.assertFalse(self.view.has_selection())
+                self.assertEqual(checked, [])
+                self.assertEqual((manager.transaction_for_undo(), manager.transaction_for_redo()), ("Seed C", "Seed D"))
+                self.rejected()
+
     def test_undo_deletes_shown_cell(self):
         """The timer must not read the deleted cell of a linked design (crash)."""
         def named(dialog, fields):

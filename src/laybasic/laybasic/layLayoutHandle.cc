@@ -23,9 +23,14 @@
 #include "layLayoutHandle.h"
 
 #include "dbEditGuard.h"
+#include "dbPropertiesRepository.h"
 #include "dbWriter.h"
 #include "dbReader.h"
+#include "tlFileUtils.h"
 #include "tlStaticObjects.h"
+#include "tlString.h"
+
+#include <algorithm>
 
 namespace lay
 {
@@ -52,6 +57,7 @@ LayoutHandle::LayoutHandle (db::Layout *layout, const std::string &filename)
     m_ref_count (0),
     m_filename (filename),
     m_dirty (false),
+    m_save_scope (SaveScope::Full),
     m_save_options_valid (false)
 {
   //  the layout gets held by the LayoutHandle object
@@ -136,6 +142,202 @@ LayoutHandle::layout_changed ()
   if (auto result = db::EditGuard::history_result_event (mp_layout->manager ())) {
     result->add (this, &LayoutHandle::history_result);
   } else {
+    if (! m_dirty && m_save_scope != SaveScope::Uncertain) {
+      if (auto rollback = db::EditGuard::rollback_event (*mp_layout)) {
+        rollback->add (this, &LayoutHandle::edit_rolled_back);
+      }
+    }
+    m_dirty = true;
+  }
+}
+
+// An inverse can itself notify observers. A write by one of them need not
+// produce a separate change event, even when it survives the rollback.
+// Require an exact match, including properties, multiplicity and cell
+// ownership. Unrecognised objects or changed order keep the save warning.
+static bool same_shape (const db::Shape &a, const db::Shape &b)
+{
+  if (a.type () != b.type () || a.prop_id () != b.prop_id ()) {
+    return false;
+  }
+  switch (a.type ()) {
+  case db::Shape::Box:
+  case db::Shape::ShortBox:      return a.box () == b.box ();
+  case db::Shape::Polygon:       return a.polygon () == b.polygon ();
+  case db::Shape::SimplePolygon: return a.simple_polygon () == b.simple_polygon ();
+  case db::Shape::Path:          return a.path () == b.path ();
+  case db::Shape::Edge:          return a.edge () == b.edge ();
+  case db::Shape::EdgePair:      return a.edge_pair () == b.edge_pair ();
+  case db::Shape::Point:         return a.point () == b.point ();
+  case db::Shape::Text:
+    // StringRef equality only compares pointers, which can share a mutable value.
+    return ! a.text ().string_ref () && ! b.text ().string_ref () && a.text () == b.text ();
+  default: return false;
+  }
+}
+
+static bool same_instance (const db::Instance &a, const db::Instance &b)
+{
+  if (! a.equals (b)) {
+    return false;
+  }
+  if (! a.is_complex ()) {
+    return true;
+  }
+  // Instance equality allows small rotation and scale changes in both
+  // individual and array placements. Those differences survive a GDS write.
+  auto x = a.complex_trans (), y = b.complex_trans ();
+  return x.mag () == y.mag () && x.mcos () == y.mcos () && x.msin () == y.msin ();
+}
+
+// GDS2WriterBase drops properties without an unsigned 16-bit attribute
+// number and writes values as strings. Check while comparing the rollback,
+// without a second pass over the shapes and instances at save time.
+static bool integer_key (const tl::Variant &key, long limit)
+{
+  return (key.is_long () || key.is_ulong () || key.is_longlong () || key.is_ulonglong ()) &&
+         key.can_convert_to_long () && key.to_long () >= 0 && key.to_long () <= limit;
+}
+
+static bool gds_properties (db::properties_id_type id)
+{
+  for (const auto &property : db::properties (id)) {
+    if (! integer_key (db::property_name (property.first), 65535) || ! db::property_value (property.second).is_a_string ()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// OASISWriter preserves integer keys below 32768 as S_GDS_PROPERTY.
+// Other keys become names. Two different keys can then have the same name:
+// both values survive but the original keys no longer retrieve them separately.
+static bool distinct_oasis_keys (db::properties_id_type id, char subst)
+{
+  const auto &properties = db::properties (id);
+  if (properties.size () < 2) {
+    return true;
+  }
+  std::map<std::string, db::property_names_id_type> names;
+  for (const auto &property : properties) {
+    const auto &key = db::property_name (property.first);
+    if (integer_key (key, 32767)) {
+      continue;
+    }
+    const char *p = key.to_string ();
+    std::string name;
+    if (! subst) {
+      name = p;
+    } else if (! *p) {
+      name += subst;
+    } else {
+      while (*p) {
+        auto c = tl::utf32_from_utf8 (p);
+        name += c >= 0x21 && c <= 0x7e ? char (c) : subst;
+      }
+    }
+    auto seen = names.emplace (name, property.first);
+    if (! seen.second && seen.first->second != property.first) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <class Iter, class Equal, class Saved>
+static bool same_items (Iter a, Iter b, Equal equal, const Saved &saved)
+{
+  for ( ; ! a.at_end () && ! b.at_end (); ++a, ++b) {
+    if (! equal (*a, *b) || ! saved ((*a).prop_id ())) {
+      return false;
+    }
+  }
+  return a.at_end () && b.at_end ();
+}
+
+template <class Saved>
+static bool same_layout (const db::Layout &a, const db::Layout &b, const Saved &saved)
+{
+  if (a.dbu () != b.dbu () || a.prop_id () != b.prop_id () || ! saved (a.prop_id ()) ||
+      a.technology_name () != b.technology_name ()) {
+    return false;
+  }
+  // Compare the typed context as written. Variant equality deliberately
+  // treats nearby numeric values and some different types as equivalent.
+  std::vector<std::string> am, bm;
+  if (! a.get_context_info (am) || ! b.get_context_info (bm) || am != bm) {
+    return false;
+  }
+  std::vector<unsigned int> layers;
+  for (unsigned int i = 0; i < std::max (a.layers (), b.layers ()); ++i) {
+    if (a.is_valid_layer (i) != b.is_valid_layer (i)) {
+      return false;
+    }
+    if (a.is_valid_layer (i)) {
+      if (a.get_properties (i) != b.get_properties (i)) {
+        return false;
+      }
+      layers.push_back (i);
+    }
+  }
+  for (db::cell_index_type i = 0; i < std::max (a.cells (), b.cells ()); ++i) {
+    if (a.is_valid_cell_index (i) != b.is_valid_cell_index (i)) {
+      return false;
+    }
+    if (! a.is_valid_cell_index (i)) {
+      continue;
+    }
+    const auto &ac = a.cell (i);
+    const auto &bc = b.cell (i);
+    am.clear ();
+    bm.clear ();
+    if (ac.prop_id () != bc.prop_id () || ! saved (ac.prop_id ()) || ac.is_ghost_cell () != bc.is_ghost_cell () ||
+        ac.is_proxy () != bc.is_proxy () || ac.can_skip_replica () != bc.can_skip_replica () ||
+        std::string (a.cell_name (i)) != b.cell_name (i) ||
+        ! a.get_context_info (i, am) || ! b.get_context_info (i, bm) || am != bm ||
+        ! same_items (ac.begin (), bc.begin (), same_instance, saved)) {
+      return false;
+    }
+    for (auto layer : layers) {
+      const auto &as = ac.shapes (layer);
+      const auto &bs = bc.shapes (layer);
+      if ((! as.empty () || ! bs.empty ()) &&
+          ! same_items (as.begin (db::ShapeIterator::All), bs.begin (db::ShapeIterator::All), same_shape, saved)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void
+LayoutHandle::edit_rolled_back (const db::Layout *before)
+{
+  // An earlier full save may have subscribed this handle. Keep the actual
+  // change notifications if we can no longer rely on that file.
+  if (m_save_scope == SaveScope::Uncertain) {
+    return;
+  }
+  if (! before || mp_layout->under_construction ()) {
+    m_dirty = true;
+    return;
+  }
+  try {
+    // Re-arm coalesced invalidations for the next edit on this layer.
+    mp_layout->update ();
+    // A save in an untouched sibling tab can also subscribe this handle.
+    // Writer omissions may preserve an existing warning, never raise a new one.
+    auto saved = [this] (db::properties_id_type id) {
+      if (! m_dirty || ! id) {
+        return true;
+      }
+      if (m_save_scope == SaveScope::OASIS) {
+        return distinct_oasis_keys (id, m_oasis_substitution);
+      }
+      return m_save_scope != SaveScope::GDS2 || gds_properties (id);
+    };
+    m_dirty = ! same_layout (*mp_layout, *before, saved);
+  } catch (...) {
     m_dirty = true;
   }
 }
@@ -312,6 +514,49 @@ LayoutHandle::set_save_options (const db::SaveLayoutOptions &options, bool valid
   m_save_options_valid = valid;
 }
 
+// Inspect only the writer settings and the cells. A successful explicit
+// save always clears the indicator, even when it cannot be used to prove
+// that the layout after a later rollback is still saved.
+static bool complete_save (const db::Layout &layout, const db::SaveLayoutOptions &options, char &oasis_substitution)
+{
+  const bool gds = options.format () == "GDS2";
+  if ((! gds && options.format () != "OASIS") || ! options.selects_all_cells_and_layers () ||
+      options.dont_write_empty_cells () || ! options.write_context_info () || options.scale_factor () != 1.0 ||
+      (options.dbu () != 0.0 && options.dbu () != layout.dbu ())) {
+    return false;
+  }
+
+  bool cell_properties = true;
+  size_t limit = std::string::npos;
+  // Query the installed stream plugin without linking laybasic against it.
+  db::SaveLayoutOptions copy (options);
+  if (gds) {
+    if (layout.prop_id () && ! copy.get_option_by_name ("gds2_write_file_properties").to_bool ()) {
+      return false;
+    }
+    cell_properties = copy.get_option_by_name ("gds2_write_cell_properties").to_bool ();
+    limit = std::max (8u, copy.get_option_by_name ("gds2_max_cellname_length").to_uint ());
+  } else {
+    auto subst = copy.get_option_by_name ("oasis_substitution_char").to_stdstring ();
+    if (subst.size () > 1) {
+      return false;
+    }
+    oasis_substitution = subst.empty () ? 0 : subst[0];
+  }
+  for (auto i = layout.begin (); i != layout.end (); ++i) {
+    if (gds && i->prop_id () && ! cell_properties) {
+      return false;
+    }
+    // GDS and OASIS both substitute spaces and non-ASCII bytes in names.
+    const std::string name (layout.cell_name (i->cell_index ()));
+    if (name.empty () || name.size () > limit ||
+        std::any_of (name.begin (), name.end (), [] (unsigned char c) { return c < 0x21 || c > 0x7e; })) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void
 LayoutHandle::save_as (const std::string &fn, tl::OutputStream::OutputStreamMode om, const db::SaveLayoutOptions &options, bool update, int keep_backups)
 {
@@ -330,6 +575,9 @@ LayoutHandle::save_as (const std::string &fn, tl::OutputStream::OutputStreamMode
 
     remove_file_from_watcher (filename ());
 
+    // The new destination remains associated even if opening or writing it
+    // fails. Only a successful full save can restore the rollback baseline.
+    m_save_scope = SaveScope::Uncertain;
     rename (filename_for_caption (fn));
 
     //  NOTE: we don't use set_filename since this would re-attach the file watcher
@@ -351,8 +599,30 @@ LayoutHandle::save_as (const std::string &fn, tl::OutputStream::OutputStreamMode
       }
     }
 
+    // Invalidate only the rollback baseline of any other handle for this
+    // file. Cloned views share one handle. A cell export (update == false)
+    // can supersede even its own source file without updating the document.
+    for (const auto &entry : ms_dict) {
+      auto handle = entry.second;
+      if ((! update || handle != this) && ! handle->filename ().empty () && tl::is_same_file (handle->filename (), fn)) {
+        handle->m_save_scope = SaveScope::Uncertain;
+      }
+    }
+
     if (update) {
       add_file_to_watcher (filename ());
+      try {
+        if (complete_save (*mp_layout, options, m_oasis_substitution)) {
+          m_save_scope = options.format () == "GDS2" ? SaveScope::GDS2 : SaveScope::OASIS;
+        }
+      } catch (...) {
+        // The save succeeded even if its plugin settings are unavailable.
+      }
+      if (m_save_scope != SaveScope::Uncertain) {
+        if (auto rollback = db::EditGuard::rollback_event (*mp_layout, true)) {
+          rollback->add (this, &LayoutHandle::edit_rolled_back);
+        }
+      }
       m_dirty = false;
     }
 
@@ -393,6 +663,7 @@ LayoutHandle::load (const db::LoadLayoutOptions &options, const std::string &tec
   add_file_to_watcher (filename ());
 
   m_save_options.set_format (reader.format ());
+  m_save_scope = SaveScope::Full;
   m_dirty = false;
   return new_lmap;
 }
@@ -421,6 +692,7 @@ LayoutHandle::load ()
   add_file_to_watcher (filename ());
 
   m_save_options.set_format (reader.format ());
+  m_save_scope = SaveScope::Full;
   m_dirty = false;
   return new_lmap;
 }

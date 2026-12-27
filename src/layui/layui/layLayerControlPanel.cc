@@ -52,6 +52,7 @@
 #include <QPixmap>
 #include <QHeaderView>
 #include <QMenu>
+#include <QPointer>
 #include <QToolButton>
 #include <QMessageBox>
 #include <QItemDelegate>
@@ -392,6 +393,18 @@ LayerControlPanel::~LayerControlPanel ()
   //  .. nothing yet ..
 }
 
+// A property change is announced inside its transaction. Check the
+// final mask synchronously, before even a queued Delete can use the
+// old selection. Do not call selection listeners from db::Manager.
+static void commit_layer_change (lay::LayoutViewBase *view)
+{
+  tl::weak_ptr<lay::LayoutViewBase> alive (view);
+  view->commit ();
+  if (alive) {
+    alive->canvas ()->layers_hidden_event ();
+  }
+}
+
 void
 LayerControlPanel::recover ()
 {
@@ -408,7 +421,7 @@ LayerControlPanel::cm_delete ()
 
   transaction (tl::to_string (QObject::tr ("Delete layer views")));
   do_delete ();
-  commit ();
+  commit_layer_change (mp_view);
 
   END_PROTECTED_CLEANUP { 
     recover (); 
@@ -773,7 +786,7 @@ LayerControlPanel::cm_source ()
 
       transaction (tl::to_string (QObject::tr ("Select source")));
       mp_view->set_properties (sel, props);
-      commit ();
+      commit_layer_change (mp_view);
 
       END_PROTECTED_CLEANUP { recover (); }
 
@@ -863,7 +876,7 @@ LayerControlPanel::cm_show_only ()
     }
   }
 
-  commit ();
+  commit_layer_change (mp_view);
 
   END_PROTECTED_CLEANUP { recover (); }
 }
@@ -903,7 +916,7 @@ LayerControlPanel::cm_toggle_visibility ()
     mp_view->set_properties (*l, props);
   }
 
-  commit ();
+  commit_layer_change (mp_view);
 
   END_PROTECTED_CLEANUP { recover (); }
 }
@@ -967,9 +980,11 @@ LayerControlPanel::cm_remove_tab ()
   mp_view->delete_layer_list (mp_view->current_layer_list ());
   end_updates ();
 
-  commit ();
-
-  emit order_changed ();
+  QPointer<LayerControlPanel> panel (this);
+  commit_layer_change (mp_view);
+  if (panel) {
+    emit order_changed ();
+  }
 
   END_PROTECTED_CLEANUP { recover (); }
 }
@@ -1027,7 +1042,7 @@ LayerControlPanel::cm_make_invalid ()
     mp_view->set_properties (*l, props);
   }
 
-  commit ();
+  commit_layer_change (mp_view);
 
   END_PROTECTED_CLEANUP { recover (); }
 }
@@ -1047,7 +1062,7 @@ LayerControlPanel::cm_hide ()
     mp_view->set_properties (*l, props);
   }
 
-  commit ();
+  commit_layer_change (mp_view);
 
   END_PROTECTED_CLEANUP { recover (); }
 }
@@ -1069,7 +1084,7 @@ LayerControlPanel::cm_hide_all ()
     }
   }
 
-  commit ();
+  commit_layer_change (mp_view);
 
   END_PROTECTED_CLEANUP { recover (); }
 }
@@ -1694,7 +1709,7 @@ LayerControlPanel::double_clicked (const QModelIndex &index, Qt::KeyboardModifie
 
     mp_view->set_properties (item, props);
 
-    commit ();
+    commit_layer_change (mp_view);
 
   }
 

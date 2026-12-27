@@ -4,7 +4,7 @@
 A thin square in the color of the layer. The wire can still leave in any
 direction, and either side of the square is its width. Display only.
 """
-from . import native_snap
+from . import landmarks, native_snap
 from .tech import pya
 
 
@@ -24,6 +24,8 @@ class PathStart:
                 or tracking.pointer is None or tracking.pointer_view != ed.view or ed.view.current_layer.at_end()):
             return None
         node = ed.view.current_layer.current()
+        if not landmarks.visible(ed.view, node):
+            return None
         return ed, ed.base, node.source, ed.view.get_config("edit-path-width"), self.panel.snap.checked
 
     def show(self, ed, point, at=None):
@@ -50,6 +52,10 @@ class PathStart:
 
     def follow(self):
         """The layer, the width or the tool can change while the pointer rests."""
+        if self.panel.tracking.pending_display:
+            # first_path_point also orders snap candidates. A width-only
+            # query during Undo must not pre-empt the pending full hover.
+            return
         state = self._state()
         if state != self.state:
             self.clear()

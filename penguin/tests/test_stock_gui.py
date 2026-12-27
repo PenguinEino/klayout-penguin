@@ -116,12 +116,12 @@ class StockGui(unittest.TestCase):
         settle()
         record(menu=symbol)
 
-    def mouse(self, x, y, click=True, double=False, mods=None):
+    def mouse(self, x, y, click=True, double=False, mods=None, *, motion=True):
         mods = pressed[0] if mods is None else mods
         pixel = self.view.viewport_trans() * pya.DPoint(x, y)
         scale = self.view.viewport_width() / self.canvas.width
         pos = pya.QPointF(round(pixel.x / scale), self.canvas.height - 1 - round(pixel.y / scale))
-        events = [(pya.QEvent.MouseMove, qt.NoButton, qt.NoButton)]
+        events = [(pya.QEvent.MouseMove, qt.NoButton, qt.NoButton)] if motion else []
         if click:
             events.extend([(pya.QEvent.MouseButtonPress, qt.LeftButton, qt.LeftButton),
                            (pya.QEvent.MouseButtonRelease, qt.LeftButton, qt.NoButton)])

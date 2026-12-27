@@ -145,6 +145,29 @@ class NetWindowTest(unittest.TestCase):
         self.assertGreater(self.used, 40)
         self.assertGreater(self.rules["CO.Z3"] + self.rules["GC.ANT"] + self.rules["M1.CO"], 0, self.rules)
 
+    def test_move_beside_split_electrode(self):
+        """Moving metal leaves both sets of AC checks alone, even when they disagree."""
+        for active in (False, True):
+            with self.subTest(active=active):
+                self.open()
+                if active:
+                    self.add("", B(25000, 25000, 55000, 55000), "AC")
+                leg = self.add("", B(0, 10000, 72200, 12200), "GC")
+                self.add("", B(70000, 12200, 72200, 70000), "GC")
+                source = self.add("A", B(0, 0, 6000, 4000))
+                self.add("B", B(10000, 0, 16000, 4000))
+                self.attach()
+                self.ed.mode = "Enforce"
+                for left, bad_left in ((0, 0), (2000, 3000)):  # drag the right edge, then move the box
+                    key = self.key("M1", source)
+                    self.assertFalse(self.compare({key: B(left, 0, 8000, 4000)}, local=True))
+                    faults = self.compare({key: B(bad_left, 0, 9000, 4000)}, local=True)
+                    self.assertIn("M1.S1", [v.rule for v in faults])
+                # Even if local checks cover GC, the merged part does not know the original partition.
+                self.ed.base.process.local_layers |= {"GC"}
+                self.compare({self.key("GC", leg): leg.bbox().moved(50, 0)}, local=False)
+                self.doCleanups()
+
     def test_schematic(self):
         """Bound devices and ports. Cutting a gate wire loses its discharge path."""
         self.open()

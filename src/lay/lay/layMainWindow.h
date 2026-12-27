@@ -644,6 +644,11 @@ public:
   tl::event<int> view_created_event;
 
   /**
+   *  @brief File/New Layout has installed the selected cell and initial view
+   */
+  tl::event<lay::CellViewRef, db::cell_index_type> new_layout_event;
+
+  /**
    *  @brief An event indicating the start of a session restore
    */
   tl::Event begin_restore_session;
@@ -832,6 +837,9 @@ private:
   db::Manager m_manager;
 
   lay::ProgressReporter *mp_pr;
+  enum class CancelPhase { Idle, Cancelling, Notifying };
+  CancelPhase m_cancel_phase = CancelPhase::Idle;
+  void cancel_operations (bool recover_transaction);
 
   void init_menu ();
 

@@ -168,6 +168,12 @@ public:
    */
   void select_all_cells ();
 
+  /** @brief Whether both cells and layers use the default selection of all items. */
+  bool selects_all_cells_and_layers () const
+  {
+    return m_all_cells && m_all_layers;
+  }
+
   /**
    *  @brief Set the database unit to be saved
    */

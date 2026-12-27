@@ -524,7 +524,10 @@ ShapeEditService::commit_shapes (db::Transaction &transaction)
     return true;
   }
   transaction.close ();
-  return manager ()->transaction_id_for_undo () == transaction.id ();
+  //  An early veto also skips commit_shapes. Only a nonempty transaction
+  //  that failed to reach the undo history counts as a rollback.
+  m_shape_rolled_back = manager ()->transaction_id_for_undo () != transaction.id ();
+  return ! m_shape_rolled_back;
 }
 
 //  Preview and commit consume the same ordered, property-bearing replacement.
@@ -722,22 +725,31 @@ ShapeEditService::open_editor_hooks ()
 void
 ShapeEditService::close_editor_hooks (bool with_commit)
 {
+  //  Consume the outcome before dispatch. A hook can start another edit,
+  //  throw or stop delivery to later hooks.
+  const bool rolled_back = m_shape_rolled_back;
+  m_shape_rolled_back = false;
   if (with_commit) {
     call_editor_hooks (m_editor_hooks, &edt::EditorHooks::commit_shapes);
   }
-  call_editor_hooks (m_editor_hooks, &edt::EditorHooks::end_create_shapes);
+  call_editor_hooks (m_editor_hooks, &edt::EditorHooks::finish_create_shapes, rolled_back);
 
   m_editor_hooks.clear ();
 }
 
 template <class Shape>
 db::DPoint
-ShapeEditService::constrain_shape (const char *tool, const db::DPoint &target, const Shape &shape)
+ShapeEditService::constrain_shape (const char *tool, const db::DPoint &target, const Shape &shape, const db::DPoint *previous)
 {
   if (combine_mode () == CM_Add && ! m_editor_hooks.empty () && db::EditGuard::attached (manager ())) {
     db::Shapes tmp (true);
     db::DVector delta = constrain (m_editor_hooks, tool, target, edit_grid (), tmp.insert (shape), trans ().inverted ());
     if (delta != db::DVector ()) {
+      // A diagonal projection can put the last accepted vertex halfway
+      // between edit grid lines. Staying there creates no new coordinate.
+      if (previous && previous->equal (target + delta)) {
+        return *previous;
+      }
       db::DPoint corrected = snap (target + delta);
       if (corrected.equal (target + delta)) {
         return corrected;
@@ -747,9 +759,9 @@ ShapeEditService::constrain_shape (const char *tool, const db::DPoint &target, c
   return target;
 }
 
-template db::DPoint ShapeEditService::constrain_shape<db::Box> (const char *, const db::DPoint &, const db::Box &);
-template db::DPoint ShapeEditService::constrain_shape<db::Path> (const char *, const db::DPoint &, const db::Path &);
-template db::DPoint ShapeEditService::constrain_shape<db::Polygon> (const char *, const db::DPoint &, const db::Polygon &);
+template db::DPoint ShapeEditService::constrain_shape<db::Box> (const char *, const db::DPoint &, const db::Box &, const db::DPoint *);
+template db::DPoint ShapeEditService::constrain_shape<db::Path> (const char *, const db::DPoint &, const db::Path &, const db::DPoint *);
+template db::DPoint ShapeEditService::constrain_shape<db::Polygon> (const char *, const db::DPoint &, const db::Polygon &, const db::DPoint *);
 
 template <class Shape>
 bool

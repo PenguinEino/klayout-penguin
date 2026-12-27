@@ -103,6 +103,61 @@ class PlainMos(unittest.TestCase):
                         or pya.Region(top.begin_shapes_rec(top.layout().find_layer(*editor.LAYERS["WN"]))).is_empty())
         self.assertFalse([c.name for c in top.layout().each_cell() if "_pg1_" in c.name])
 
+    def test_shared_pcell_keeps_each_placement_and_net(self):
+        self.sheets["swapped"] = self.sheet("swapped", dict(M7="B Y VDD", M1="A Y VDD", M2="A Y N", M3="B N GND"))
+        points = schematic.process.plain_points
+        for case in ("nand", "swapped"):
+            top, spec = self.design(case, wires=False)
+            bound = schematic._instances(top, spec)
+            devices = list(schematic._devices(spec))
+            cells = {bound[uid].cell_index for uid, _, _ in devices}
+            self.assertLess(len(cells), len(devices))
+            expected = []
+            for i, (uid, device, label) in enumerate(devices):
+                inst = bound[uid]
+                if case == "swapped":
+                    inst.trans = pya.Trans(i % 4, bool(i % 2), 30000 * i, 16000)
+                for pin, (layer, point) in points(device, top.layout().dbu).items():
+                    formal = pin.split("[")[0]
+                    pins = device["pins"]
+                    other = pins[{"D": "S", "S": "D"}[formal]] if formal in ("D", "S") else ""
+                    expected.append((pins[formal], layer, inst.trans * point, label + "." + pin, other))
+            with patch.object(schematic.process, "plain_points", wraps=points) as read:
+                actual = [a for a in schematic.anchors(top, spec) if not a[3].startswith("port.")]
+                self.assertEqual(actual, expected)
+                self.assertEqual(read.call_count, len(cells))
+
+    def test_shared_cell_after_undo(self):
+        spec = schematic.read(self.sheets["hierarchy"])
+        manager = pya.Manager()
+        layout = pya.Layout(True, manager)
+        layout.technology_name = "TR-1um"
+        top = layout.create_cell(spec["cell"])
+        schematic.apply(top, spec, plain=True)
+        blocks = schematic._instances(top, spec)
+        left, right = (blocks[schematic._uid(name, "block")] for name in ("x1", "x2"))
+        self.assertEqual(left.cell_index, right.cell_index)
+        local = schematic.anchors(left.cell, spec["blocks"][0]["project"])
+        original = left.trans, right.trans
+        moved = pya.Trans(1, True, 34000, 56000), pya.Trans(3, False, -26000, 130000)
+
+        def check(poses):
+            current = schematic.anchors(top, spec)
+            for name, pose, connections in zip(("x1", "x2"), poses, ({"Y": "MID"}, {"A": "MID"})):
+                expected = [(connections.get(net, net), layer, pose * point, name + "/" + label,
+                             connections.get(other, other)) for net, layer, point, label, other in local]
+                self.assertEqual([a for a in current if a[3].startswith(name + "/")], expected)
+
+        check(original)
+        manager.transaction("Reorient both inverters")
+        left.trans, right.trans = moved
+        manager.commit()
+        check(moved)
+        manager.undo()
+        check(original)
+        manager.redo()
+        check(moved)
+
     def test_incomplete_or_wrong_body_fails(self):
         for case, options in (("no-well", dict(well=False)), ("no-taps", dict(taps=False)),
                               ("body-on-output", dict(body=(16, 34)))):

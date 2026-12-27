@@ -6,7 +6,6 @@ Penguin project. This only writes the netlist that Xschem exports for LVS, with
 the expressions evaluated. The deck alone decides whether it matches.
 """
 from pathlib import Path
-import subprocess
 import tempfile
 
 from . import programs, schematic_spice as spice, steady_export
@@ -22,10 +21,9 @@ def beside(ed):
 
 def _export(source):
     with tempfile.TemporaryDirectory(prefix="penguin-chip-") as folder:
-        result = subprocess.run(programs.xschem(source.parent, "-x", "-q", "-n", "-s", "-o", folder,
-                                                "--tcl", "set lvs_netlist 1", str(source)),
-                                cwd=source.parent, env=programs.xschem_environment(),
-                                capture_output=True, text=True, timeout=45)
+        command = programs.xschem(source.parent, "-x", "-q", "-n", "-s", "-o", folder,
+                                  "--tcl", "set lvs_netlist 1", str(source))
+        result = yield command, dict(cwd=source.parent, env=programs.xschem_environment(), timeout=45)
         output = Path(folder) / (source.stem + ".spice")
         # 10 reports ERC remarks, such as the open inputs of an unused pad. The netlist is complete.
         if result.returncode not in (0, 10) or not output.is_file():
@@ -77,7 +75,7 @@ def flatten(text, top, models):
 def read(source, top, models):
     """(netlist, {file it came from: hash})"""
     source = Path(source).resolve(strict=True)
-    text, files = steady_export.run(source, lambda: _export(source))
+    text, files = programs.finish(steady_export.run(source, lambda: _export(source)))
     return flatten(text, top, models), {f: sha for f, sha in files.items() if sha}
 
 

@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xschem"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import channels
 import examples
+from verification_steps import launched
 
 dock = ui.panel
 passed = "DRC 0 · LVS match"
@@ -74,7 +75,7 @@ def check(root):
     def failed(stage, missing=False):
         name = "missing DRC report" if missing else ("DRC timeout", "LVS timeout")[stage]
         dock.run_verify(root)
-        job = dock.job
+        job = launched(dock)
         invalid(name + " started", running=True)
         if stage:
             os.killpg(job.processes[1].pid, signal.SIGSTOP)  # LVS outlives DRC.

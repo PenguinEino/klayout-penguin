@@ -110,15 +110,18 @@ class Panel:
         # Nets in work, whether all others step back, and the only net on the canvas.
         self.active, self.dimmed, self.shown = frozenset(), False, ""
         self.flights = []  # (net, edge, marker) of the flight lines in self.lines.
+        self._flight_source = None  # The extraction and its optional projection onto a schematic net.
         self.busy = False
         self.starting = 5  # Beats. Qt undoes a new width just after it has restored the window.
         self.view_pending = False
+        self.new_layouts = []
         self.stock_preview = None
         self.jobs = {}
         self.verify_folders = {}
         self.verify_notes = {}
         self.verify_kinds = {}  # The last kind of check of each design, for Restart.
         self.report = self.owner = None
+        self._report_generation = None
         self.report_seconds = 0  # What the runs behind the report have taken.
         self.other_half = None  # Design, report, files and seconds of the check that the running one leaves out.
         self.report_status = False
@@ -158,6 +161,7 @@ class Panel:
         self.path_vias = None  # What the via choices are for while the stock Path draws.
         self.route_via = None  # They are among the options of Path.
         self.issues, self.listed = pya.QListWidget(), []  # In Findings.
+        self._listed_issues = self._listed_notices = None
         self.issues.itemClicked += lambda *args: self.call(self.locate)
         from . import recovery, save_verify, saved_results
         self.restore = saved_results.Controller(self)
@@ -168,9 +172,12 @@ class Panel:
         self.bottom = bottom_line.BottomLine(self)
         self.buttons["Findings"] = self.bottom.verdict
         self.details.toggled += self._message_changed
+        self.lines_on.toggled += self._flight_lines
         self.mode.currentIndexChanged += lambda *_: self.settings(mode=self.mode.currentText)
         self.protected.toggled += lambda checked: self.settings(protect=checked)
         window.on_current_view_changed += self.view_changed
+        if hasattr(window, "on_new_layout"):
+            window.on_new_layout += self.new_layout
         self.keep.toggled += self.keep_changed
         path_vias.refresh(self, restart=True)
         self.net.activated += lambda *_: self.call(self.show_net)
@@ -179,6 +186,9 @@ class Panel:
         window.destroyed += self.shutdown_verification
         self.timer = pya.QTimer(self.widget)
         self.timer.timeout += self._beat
+        self.verification_timer = pya.QTimer(self.widget)
+        self.verification_timer.timeout += self._verification_ready
+        self.refreshing_dirty = False
         self.tracking = tracking.Tracking(self)
         self.passing = passing.Passing(self)
         self.outcome = None  # Editor, revision and text of the last Update.
@@ -299,7 +309,7 @@ class Panel:
                                  f"This is a child cell. Return to {ed.parent.top.name} with Edit cell"))
         return ed
 
-    def add_editor(self, view, top, project=None, repair=None):
+    def add_editor(self, view, top, project=None, repair=None, *, fit=True):
         if view.is_transacting():
             raise ValueError("Finish the current edit before attaching a layout")
         cv = view.active_cellview()
@@ -336,8 +346,9 @@ class Panel:
         self.bind(ed)
         self.grid.apply(view)
         view.add_missing_layers()
-        view.max_hier()
-        view.zoom_fit()
+        if fit:
+            view.max_hier()
+            view.zoom_fit()
         return ed
 
     def bind(self, ed):
@@ -366,6 +377,7 @@ class Panel:
         self.passing.clear_frames()
         self.issues.clear()
         self.listed = []
+        self._listed_issues = self._listed_notices = None
         self.net.clear()
         self.invalidate_report("No attached layout")
         self.count_issues()
@@ -434,6 +446,46 @@ class Panel:
                 self.child.set_protection(root.protect)
             return self.child
         return root
+
+    def new_layout(self, cv, initial):
+        """File > New Layout has selected the initial cell and set the zoom."""
+        if (not cv.is_valid() or cv.cell_index != initial or not cv.layout().is_valid_cell_index(initial)
+                or cv.technology not in ("", editor.PROCESS.name)):
+            return
+        # A dialog can run inside another command. Follow its cellview even
+        # if another tab comes to the front before that command returns.
+        self.new_layouts.append((cv, cv.cell))
+        if self.busy:
+            self.view_pending = True
+        else:
+            self.call(self.sync_view)
+
+    def attach_new(self, view, cv, top):
+        if cv.context_path or cv.cell != top or cv.technology not in ("", editor.PROCESS.name):
+            return
+        self.retire_closed(view)
+        # A panel has one protected design. A second cellview must not
+        # take over its guard, schematic or verification results.
+        for ed in self.editors:
+            if ed.view == view:
+                if ed.top != top:
+                    self.say(say("このタブでは別のレイアウトを保護しています。作図支援を使うには新しいタブで開いてください。",
+                                 "Another layout is protected in this panel. Open the layout in a new tab for drawing assistance."), True)
+                return
+        # Applying the default PDK replaces the layer list. Keep an
+        # explicit layer chosen in the dialog even if its row has moved.
+        layer = view.current_layer
+        source = None if cv.technology or layer.at_end() else layer.current().source
+        self.adopt_technology(view, cv)
+        if cv.is_valid() and view == self.window.current_view() and cv == view.active_cellview() and cv.cell == top:
+            self.add_editor(view, top, fit=False)
+            if source:
+                layer = view.begin_layers()
+                while not layer.at_end():
+                    if layer.current().source == source:
+                        view.current_layer = layer
+                        break
+                    layer.next()
 
     def attach(self):
         view = self.window.current_view()
@@ -600,6 +652,15 @@ class Panel:
             self.call(self.sync_view)
 
     def sync_view(self):
+        if self.new_layouts:
+            view = self.window.current_view()
+            self.new_layouts = [(cv, top) for cv, top in self.new_layouts if cv.is_valid() and not top._destroyed()]
+            if view and not tracking.changing(view):
+                for cv, top in self.new_layouts:
+                    if cv == view.active_cellview():
+                        self.new_layouts.remove((cv, top))
+                        self.attach_new(view, cv, top)
+                        break
         active = self.active_editor(self.window.current_view())
         if active != self.ed:
             group = (self.placement.shared_group(self.ed, active.top.name)
@@ -649,6 +710,27 @@ class Panel:
         if hasattr(self, "findings"):
             self.findings.count_local()
 
+    def _current_rows(self, ed):
+        # Editor.refresh replaces both lists, even when every row keeps its
+        # number and net but the marker or component count changes.
+        return self._listed_issues is ed.issues and self._listed_notices is ed.notices
+
+    def _list_local(self, ed):
+        self.issues.clear()
+        self._listed_issues, self._listed_notices = ed.issues, ed.notices
+        self.listed = ed.issues + ed.notices
+        for v in self.listed:
+            self.issues.addItem(self.fault_text(v))
+        self.count_issues()
+        if self.report is None:
+            extra, changed, loose = (sum(v.rule == rule for v in ed.notices)
+                                     for rule in ("EXTRA", "CHANGED", unconnected.RULE))
+            self.results.text = (f"{len(ed.issues)} local issues"
+                                 + (f" · {extra} extra devices" if extra else "")
+                                 + (f" · {changed} changed devices" if changed else "")
+                                 + (f" · {loose} unconnected" if loose else "")
+                                 + " · Full DRC and LVS pending")
+
     def refresh(self, *, for_display=False):
         ed = self.require()
         self.invalidate_report("Verification incomplete")
@@ -663,13 +745,7 @@ class Panel:
                 known, prior, drawn = self.known[2:]
             self.known = ed, ed.edits, known, prior, drawn
         ed.refresh(for_display=for_display)
-        self.issues.clear()
-        self.listed = ed.issues + ed.notices
-        extra, changed, loose = (sum(v.rule == rule for v in ed.notices)
-                                 for rule in ("EXTRA", "CHANGED", unconnected.RULE))
-        for v in self.listed:
-            self.issues.addItem(self.fault_text(v))
-        self.count_issues()
+        self._list_local(ed)
         names = set(a.net for a in ed.base.anchors)
         if ed.project:
             names.update(schematic.nets(ed.project))
@@ -680,11 +756,6 @@ class Panel:
             self.net.currentText = chosen
         self.context.refresh(ed)
         self.placement.update_rows()
-        self.results.text = (f"{len(ed.issues)} local issues"
-                             + (f" · {extra} extra devices" if extra else "")
-                             + (f" · {changed} changed devices" if changed else "")
-                             + (f" · {loose} unconnected" if loose else "")
-                             + " · Full DRC and LVS pending")
         self.paint()
         self.passing.edited(ed, known, prior, drawn)
 
@@ -757,6 +828,19 @@ class Panel:
             except OSError:
                 traceback.print_exc()
 
+    def _verification_ready(self):
+        """Look only for finished children between regular checks of the editor."""
+        if self.busy:
+            return
+        pending = [job for job in self.jobs.values() if isinstance(job, verify.Job) and not job.result]
+        if not pending:
+            self.verification_timer.stop()
+        elif self.timer.isActive() and any(job.ready() for job in pending):
+            view = self.window.current_view()
+            if view and view.is_transacting():
+                return  # The regular timer still enforces timeouts during edits.
+            self.call(self.tick)
+
     def forget_verification(self, ed):
         if self.restore.worker and self.restore.worker.owner is ed:
             self.restore.cancel()
@@ -815,12 +899,17 @@ class Panel:
             raise ValueError("Finish the edit before starting verification")
         kind = kind or verify.Job
         # DRC alone leaves the last LVS as it is, and the other way round. Not one from Open saved results.
-        rest = verify.rest(kind, self.report) if self.report_seconds is not None and self.holds(ed) else None
+        rest = None
+        if self.report_seconds is not None and verify.completes(kind, self.report) and self.holds(ed):
+            rest = verify.rest(kind, self.report)
         if rest is None:
             self.invalidate_report("Verification incomplete", hide=False)
         self.ready(ed, kind)
-        sheet = (chip_reference.beside(ed),) if kind is submission.Job else ()
-        job = kind(ed.top, ed.project, folder, *sheet)
+        if kind is submission.Job:
+            job = kind(ed.top, ed.project, folder, chip_reference.beside(ed))
+        else:
+            job = kind(ed.top, ed.project, folder, defer=True)
+            self.verification_timer.start(SOON)
         self.verify_kinds[ed] = kind
         self.jobs[ed] = job
         self.verify_folders[ed] = job.directory.parent
@@ -861,6 +950,8 @@ class Panel:
         self.update_progress()
 
     def poll_verification(self, ed, job):
+        if isinstance(job, verify.Job) and not job.result and not job.ready():
+            return
         project = json.loads(job.manifest.read_text())["project"] if job.reads_schematic else ed.project
 
         def validate(report=None):
@@ -933,6 +1024,7 @@ class Panel:
         self.check_publication(ed, report, versions, generation, project)
         self.owner = ed
         self.report = report
+        self._report_generation = generation
         self.report_files = versions
         if ed.dirty and not report["lvs_match"]:
             self.unrefreshed_report = (ed, ed.geometry_generation)
@@ -1097,46 +1189,15 @@ class Panel:
             root.rejected = ""
         return scope
 
-    def tick(self):
-        self.recovery.tick()
-        self.restore.poll()
-        view = self.window.current_view()
-        self.grid.tick()
-        # All tabs share one manager. To take the check of a closed tab off it now would cancel what is held at the pointer.
-        held = view and view.is_transacting()
-        for ed in self.editors[:]:
-            if not held and (ed.view._destroyed() or ed.top._destroyed()):
-                self.forget_verification(ed)
-                self.editors.remove(ed)
-                ed.close()
-                if ed is self.ed or not self.ed:
-                    self.say("", short="")  # It told of the design that is gone.
-        ed = self.sync_view()
-        self.check_job()
-        if self.path_vias is not None:
-            path_vias.refresh(self)  # Hides the choices after the Path tool.
-        self.on_save.tick()
-        if self.placement.pickup.active:
-            self.placement.pickup.poll()
-        if view and view.is_transacting():
-            return
-        self.sync_native(view)
-        # All tabs share one manager, even when the active tab has no editor.
-        # Name the tab whose check stopped the edit or history step. Never draw a background fault on this canvas.
-        for other in self.editors:
-            if other.view != view and other.rejected:
-                self.say("Rejected · " + editor.tab_reason(other)
-                         + self.location(other, other.last_fault), True)
-                other.rejected = ""
-                other.last_fault = None
-        if not ed:
-            self.net_focus.poll()
-            return
-        ed.sync_project()
-        bridge = ed.probe_bridge
+    def refresh_dirty(self, ed):
+        """Publish an outstanding extraction before drawing input or on the dock tick."""
         # A missing port can prevent local extraction. Keep the failed
         # official result for this geometry only, without marking it clean.
-        if ed.dirty and self.unrefreshed_report != (ed, ed.geometry_generation):
+        if not ed.dirty or self.refreshing_dirty or self.unrefreshed_report == (ed, ed.geometry_generation):
+            return
+        bridge = ed.probe_bridge
+        self.refreshing_dirty = True
+        try:
             self.invalidate_report("Layout changed · full verification pending")
             held = self.tracking.released
             self.cancel()
@@ -1158,6 +1219,62 @@ class Panel:
                 if left:
                     self.say(left, short="")
             ed.passed = False
+        finally:
+            self.refreshing_dirty = False
+
+    def retire_closed(self, view):
+        # All tabs share one manager. To take the check of a closed tab off it now would cancel what is held at the pointer.
+        if view and tracking.changing(view):
+            return
+        for ed in self.editors[:]:
+            if ed.view._destroyed() or ed.top._destroyed():
+                self.forget_verification(ed)
+                self.editors.remove(ed)
+                ed.close()
+                if ed is self.ed or not self.ed:
+                    self.say("", short="")  # It told of the design that is gone.
+
+    def tick(self):
+        if self.refreshing_dirty:
+            return
+        if self.stock_preview is not None:
+            self.stock_preview.sync_cancel()
+        self.recovery.tick()
+        self.restore.poll()
+        view = self.window.current_view()
+        self.grid.tick()
+        self.retire_closed(view)
+        ed = self.sync_view()
+        self.check_job()
+        if self.path_vias is not None:
+            path_vias.refresh(self)  # Hides the choices after the Path tool.
+        self.on_save.tick()
+        if self.placement.pickup.active:
+            self.placement.pickup.poll()
+        if view and tracking.changing(view):
+            return
+        self.sync_native(view)
+        # All tabs share one manager, even when the active tab has no editor.
+        # Name the tab whose check stopped the edit or history step. Never draw a background fault on this canvas.
+        for other in self.editors:
+            if other.view != view and other.rejected:
+                self.say("Rejected · " + editor.tab_reason(other)
+                         + self.location(other, other.last_fault), True)
+                other.rejected = ""
+                other.last_fault = None
+        if not ed:
+            self.net_focus.poll()
+            return
+        ed.sync_project()
+        bridge = ed.probe_bridge
+        if ed.dirty:
+            self.refresh_dirty(ed)
+        elif not self._current_rows(ed):
+            # A command such as an aborted Swap can read the edit before
+            # this tick. Publish that extraction without running it again.
+            if self.report is not None and self._report_generation != ed.geometry_generation:
+                self.invalidate_report("Layout changed · full verification pending")
+            self._list_local(ed)
         self.net_focus.poll()
         if self.outcome:
             owner, revision, text = self.outcome
@@ -1233,6 +1350,7 @@ class Panel:
     def clear(self, items):
         if items is self.lines:
             self.flights = []
+            self._flight_source = None
         while items:
             marker = items.pop()
             if not marker._destroyed():
@@ -1272,6 +1390,22 @@ class Panel:
             if not line._destroyed():
                 line.level = self.level(net)
 
+    def _flight_lines(self, *_):
+        """Replace only flight lines. Keep a selected net's highlighting, even while the lines are off."""
+        if self.flights:
+            for _, _, line in self.flights:
+                line._destroy()
+            self.lines[:] = [m for m in self.lines if not m._destroyed()]
+            self.flights = []
+        e = self.ed
+        if (self.lines_on.checked and self._flight_source and e and not e.dirty
+                and self._flight_source[0] is e.base and not e.view._destroyed()
+                and e.view == self.window.current_view()):
+            for net, a, b, shape in self._flight_source[1].flights(self.shown or None):
+                self.fly(net, pya.Edge(a, b), shape.to_dtype(e.dbu))
+        if self.stock_preview is not None:
+            self.stock_preview.repaint_flights()
+
     def paint(self, name="", *, linked=None):
         e = self.ed
         if not e or e.dirty:
@@ -1280,9 +1414,8 @@ class Panel:
         self.clear(self.lines)
         self.shown = name
         state = linked or e.base
-        if self.lines_on.checked:
-            for net, a, b, shape in state.flights(name or None):
-                self.fly(net, pya.Edge(a, b), shape.to_dtype(e.dbu))
+        self._flight_source = e.base, state
+        self._flight_lines()
         if name:
             for layer in self.tech.routing:
                 for poly in state.region(name, layer).each():
@@ -1334,6 +1467,10 @@ class Panel:
 
     def locate(self):
         ed = self.require()
+        # A gesture may already have settled the geometry while the old rows are
+        # still on screen. The next refresh can give this row to another issue.
+        if ed.dirty or not self._current_rows(ed):
+            return
         row = self.issues.currentRow
         if 0 <= row < len(self.listed):
             issue = self.listed[row]

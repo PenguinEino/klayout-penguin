@@ -334,7 +334,7 @@ ShapeFinder::find (LayoutViewBase *view, const db::DBox &region_mu)
 
   std::vector<lay::LayerPropertiesConstIterator> lprops;
   for (lay::LayerPropertiesConstIterator lp = view->begin_layers (); ! lp.at_end (); ++lp) {
-    if (lp->is_visual ()) {
+    if (lp->is_visual () && view->is_layer_visible (*lp)) {
       lprops.push_back (lp);
     }
   }
@@ -392,6 +392,9 @@ ShapeFinder::find (LayoutViewBase *view, const db::DBox &region_mu)
 bool 
 ShapeFinder::find (lay::LayoutViewBase *view, const lay::LayerProperties &lprops, const db::DBox &region_mu)
 {
+  if (! view->is_layer_visible (lprops)) {
+    return false;
+  }
   tl::AbsoluteProgress progress (tl::to_string (tr ("Selecting ...")));
   progress.set_unit (1000);
   progress.set_format ("");
@@ -796,11 +799,7 @@ InstFinder::find_internal (LayoutViewBase *view, unsigned int cv_index, const db
 
   m_visible_layer_indexes.clear ();
   if (m_visible_layers) {
-    for (lay::LayerPropertiesConstIterator l = view->begin_layers (); !l.at_end (); ++l) {
-      if (! l->has_children () && l->visible (true /*real*/) && l->valid (true /*real*/) && l->cellview_index () == int (cv_index)) {
-        m_visible_layer_indexes.push_back (l->layer_index ());
-      }
-    }
+    m_visible_layer_indexes = view->visible_layer_indices (cv_index);
     //  add guiding shape and error layers so we can select cells by error markers or guiding shapes
     if (view->guiding_shapes_visible ()) {
       m_visible_layer_indexes.push_back (cv->layout ().guiding_shape_layer ());

@@ -17,6 +17,7 @@ here = Path(__file__).resolve()
 sys.path.insert(0, str(here.parent))
 from circuit_drawing import D, Drawing, editor, panel, pya, qt, schematic, window
 from penguin import explain_layout
+from real_keys import press
 
 
 class Ports(Drawing):
@@ -91,6 +92,101 @@ class Ports(Drawing):
         self.assertEqual(self.pick(60, 60), [])
         p = self.body("M2")
         self.assertEqual(self.pick(p.x, p.y), ["cell"])
+
+    def test_hidden_half(self):
+        """#572 A visible half still carries its partner. Two hidden halves leave no selection."""
+        focus, old, spots = panel.net_focus, self.port("Y"), self.spots("Y")
+        self.addCleanup(focus.clear)
+        self.tool("select")
+
+        def layer(spec):
+            it = self.view.begin_layers()
+            while not it.at_end() and (it.current().source_layer, it.current().source_datatype) != spec:
+                it.next()
+            self.assertFalse(it.at_end())
+            self.view.current_layer = it
+            self.pause()
+
+        def pair():
+            self.assertEqual(self.view.selection_size(), 2)
+            self.assertEqual({p.layer for p in self.view.each_object_selected()},
+                             {self.top.layout().find_layer(*s) for s in (schematic._M1, schematic._PIN)})
+
+        layer(schematic._M1)
+        self.click(spots["pad"].x, spots["pad"].y)
+        pair()
+        press("H")
+        press("H")
+        pair()  # The native selection change occurs inside the H handler.
+        for half, visible, hidden in (("pad", schematic._M1, schematic._PIN), ("label", schematic._PIN, schematic._M1)):
+            with self.subTest(visible=half):
+                layer(visible)
+                self.assertEqual(self.view.layer_focus(), 100)
+                shown = {(n.source_layer, n.source_datatype) for n in self.view.each_layer() if self.view.is_layer_visible(n)}
+                self.assertIn(visible, shown)
+                self.assertNotIn(hidden, shown)
+                at, before = spots[half], self.revision
+                self.click(60, 60)
+                self.click(at.x, at.y)
+                pair()
+                self.click(60, 60)
+                self.hover(at.x, at.y)
+                press("W")
+                pair()  # The only visible candidate still takes its partner.
+                layer(editor.LAYERS["AN"])
+                self.assertFalse(self.view.has_selection())
+                press("W")
+                self.assertFalse(self.view.has_selection())
+                layer(visible)
+                press("W")
+                pair()
+                self.tool("move")
+                self.click(at.x, at.y)
+                self.click(at.x, at.y + 6)
+                self.committed(before)
+                self.moved("Y", old, 0, 6)
+                self.menu("cm_undo")
+                self.ready()
+                self.assertEqual(self.port("Y"), old)
+                self.assertEqual(len(self.pick(at.x, at.y)), 2)
+                press(qt.Key_Backspace)
+                self.committed(before)
+                self.assertEqual(self.port("Y"), ([], []))
+                self.menu("cm_undo")
+                self.ready()
+                self.assertEqual(self.port("Y"), old)
+                self.assertEqual(len(self.pick(at.x, at.y)), 2)
+                layer(editor.LAYERS["AN"])
+                self.assertFalse(self.view.has_selection())
+                self.click(at.x, at.y)
+                press(qt.Key_Backspace)
+                self.assertFalse(self.view.has_selection())
+                self.assertEqual(self.revision, before)
+
+    def test_hidden_panel(self):
+        """H and the layer panel agree about when a port disappears."""
+        old, before = self.port("Y"), self.revision
+        for kept, first, second in (("pad", schematic._PIN, schematic._M1), ("label", schematic._M1, schematic._PIN)):
+            at = self.spots("Y")[kept]
+            self.assertEqual(len(self.pick(at.x, at.y)), 2)
+            for hide, size in ((first, 2), (second, 0)):
+                it = self.view.begin_layers()
+                while not it.at_end() and (it.current().source_layer, it.current().source_datatype) != hide:
+                    it.next()
+                self.assertFalse(it.at_end())
+                self.view.selected_layers = [it]
+                self.view.current_layer = it
+                self.pause()
+                window.call_menu("cm_lv_toggle_visibility")
+                self.assertFalse(it.current().visible)
+                self.assertEqual(self.view.selection_size(), size)
+            press(qt.Key_Backspace)
+            self.assertEqual(self.port("Y"), old)
+            self.assertEqual(self.revision, before)
+            self.menu("cm_undo")
+            self.menu("cm_undo")
+            self.ready()
+            self.assertEqual(self.port("Y"), old)
 
     def test_delete_and_rotate(self):
         for at in self.spots("Y").values():
