@@ -35,6 +35,8 @@ QT_PLUGINS = ("platforms/qwindows.dll", "platforms/qoffscreen.dll", "styles/qmod
               "imageformats/qgif.dll", "imageformats/qico.dll", "imageformats/qjpeg.dll", "tls/qschannelbackend.dll")
 # Without tests, installers and own windows. The modules need Tcl/Tk or ncurses, or are only there for tests.
 PYTHON_WITHOUT = ("config-*", "ensurepip", "idlelib", "site-packages/*", "tkinter", "turtle.py", "turtledemo", "test",
+                  # Build-time snapshot with the builder's userbase. At runtime sysconfig imports _sysconfigdata__win32_.py.
+                  "_sysconfig_vars__win32_.json",
                   "__pycache__", "**/__pycache__", "curses", "_pyrepl", "pydoc_data", "venv", "EXTERNALLY-MANAGED",
                   *(f"lib-dynload/{name}.*" for name in ("_tkinter", "_curses", "_curses_panel", "_dbm", "_gdbm",
                     "readline", "_test*", "_xx*", "xx*", "_ctypes_test")))
