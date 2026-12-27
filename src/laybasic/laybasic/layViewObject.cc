@@ -30,6 +30,7 @@
 #endif
 
 #include "layViewObject.h"
+#include "layMove.h"
 #include "layCanvasPlane.h"
 #include "layBitmap.h"
 #if defined(HAVE_QT)
@@ -766,12 +767,22 @@ ViewObjectUI::do_mouse_move ()
 
     db::DPoint p = pixel_to_um (m_mouse_pos);
 
+    // Move grabs the pointer but deliberately passes the event on to the
+    // trackers. Do not move the same selection again in the active and
+    // background passes. Even the same coordinates in a NEW event count
+    // (e.g. after a rotation or a change of the view).
+    ViewService *moved = 0;
     auto grabbed = m_grabbed;
     for (auto g = grabbed.begin (); !done && g != grabbed.end (); ++g) {
-      done = ((*g)->enabled () && (*g)->mouse_move_event (p, m_mouse_buttons, true));
+      if ((*g)->enabled ()) {
+        if (dynamic_cast<MoveService *> (*g)) {
+          moved = *g;
+        }
+        done = (*g)->mouse_move_event (p, m_mouse_buttons, true);
+      }
     }
 
-    if (! done && mp_active_service) {
+    if (! done && mp_active_service && mp_active_service != moved) {
       done = (mp_active_service->enabled () && mp_active_service->mouse_move_event (p, m_mouse_buttons, true));
     }
 
@@ -779,7 +790,7 @@ ViewObjectUI::do_mouse_move ()
     while (svc != end_services () && !done) {
       service_iterator next = svc;
       ++next;
-      done = ((*svc)->enabled () && (*svc)->mouse_move_event (p, m_mouse_buttons, false));
+      done = (*svc != moved && (*svc)->enabled () && (*svc)->mouse_move_event (p, m_mouse_buttons, false));
       svc = next;
     }
 
@@ -883,6 +894,13 @@ ViewObjectUI::send_mouse_press_event (const db::DPoint &pt, unsigned int buttons
     mp_widget->setFocus ();
   }
 #endif
+
+  // Qt can coalesce the last motion before a click. Move, Paste and the
+  // drawing tools fix the last reported position, including its snap. Send
+  // the missing hover to the tools and trackers before arming the drag.
+  if (! m_mouse_pressed_state && ! m_in_mouse_move && (buttons & lay::LeftButton) && pt != m_mouse_pos) {
+    send_mouse_move_event (pt, buttons & lay::ModifierMask);
+  }
 
   m_mouse_pos = pt;
   m_mouse_pressed = m_mouse_pos;

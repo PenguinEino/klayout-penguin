@@ -283,6 +283,7 @@ public:
    */
   void layout_changed ();
   void history_result (bool retained);
+  void edit_rolled_back (const db::Layout *before);
 
 #if defined(HAVE_QT)
   /**
@@ -311,6 +312,13 @@ private:
   std::string m_name;
   std::string m_filename;
   bool m_dirty;
+  // Use the padding before the options. Stock libraries share this class.
+  enum class SaveScope : unsigned char { Full, GDS2, OASIS, Uncertain };
+  SaveScope m_save_scope;
+  char m_oasis_substitution = 0;
+  static_assert (alignof (std::string) >= sizeof (bool) + sizeof (SaveScope) + sizeof (char) &&
+                 alignof (db::SaveLayoutOptions) >= sizeof (bool) + sizeof (SaveScope) + sizeof (char),
+                 "Class layout of the stock libraries");
   db::SaveLayoutOptions m_save_options;
   bool m_save_options_valid;
   db::LoadLayoutOptions m_load_options;

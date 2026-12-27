@@ -21,7 +21,7 @@
 #  The notice above covers the parts from the PDK. The rest of the file is under
 #  the license of KLayout Penguin, see LICENSE and COPYRIGHT.
 #  SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
-#  Modified for the Penguin KLayout fork since 2026-12-20, last 2026-12-25.
+#  Modified for the Penguin KLayout fork since 2026-12-20, last 2026-12-27.
 #  TR-1um, https://github.com/OpenSUSI/TR-1um
 #  commit 2872e411554dd9bb9f9026a57c76228ce8782b0b
 #  Adapted from run.drc and 00_Layers.drc to 04_TapeOut.drc in
@@ -34,6 +34,7 @@
 #  and license.
 """OpenSUSI TR-1um. Rule IDs and values follow the PDK's run.drc and 02_Device.drc."""
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from functools import cached_property, lru_cache
 import math
 
@@ -59,9 +60,14 @@ _VIA_ENCLOSURES = (("V1.M1", "V1.Z1", "V1", "M1", 1),
 _MAX_METAL_WIDTH = 45  # M1.W3 and M2.W3, ordinary routing (µm)
 _GATE_ACTIVE_SPACE = 0.4  # GA.AN and GA.AP, in µm
 _GATE_CAP_SPACE = 1.5  # GA.CX, non-capacitor poly to capacitor well
+_AC_EDGES = {"GC": 1.4, "AN": 2.8}  # Exact enclosure and separation in run.drc.
 _SCRIBE_SPACE = 5.0  # M1.SCR and M2.SCR
 _DIODE_ACTIVE_SPACE = 2.8  # DN.AN and DP.AP, µm
 _DIODE_WIDTH = 3.6  # DN.W1 and DP.W1, µm
+_MOS_MASKS = ("CO", "GC", "AN", "AP", "WN")
+_MOS_INPUTS = _MOS_MASKS + ("ESD", "GR")
+_SPECIAL_MASKS = ("AC", "AR", "GR", "ESD")
+_MOS_GROUP_THRESHOLD = 256
 _WELL_SPACE = 4.0  # WN.S1 applies to all wells, in addition to the pair rules.
 _DEVICE_LIMITS = {"WN": (8, _WELL_SPACE), "AN": (1.4, 1.4), "AP": (1.4, 1.4),
                   "AC": (28.5, 6.4), "AR": (None, 4)}
@@ -138,8 +144,9 @@ def active_roles(layer):
     """Split transistor diffusion at gates and identify well/substrate ties."""
     an, ap, gate, well = (layer(k) for k in ("AN", "AP", "GC", "WN"))
     waiting = _waiting(layer)
-    return dict(AN=(an - gate) - well, AP=((ap & well) + waiting) - gate,
-                NTAP=an & well, PTAP=ap - well - waiting)
+    inside, outside = ap.andnot(well)
+    return dict(AN=(an - gate) - well, AP=(inside + waiting) - gate,
+                NTAP=an & well, PTAP=outside - waiting)
 
 
 # How each output of the official deck is judged while editing. A plain tuple
@@ -207,6 +214,149 @@ _RR_WIDTHS = (2.8, 4, 6, 12, 20)
 _RS_WIDTHS = (4, 6, 12, 20)
 
 
+def _mos_bands(pieces, axis, gap):
+    """Split between whole polygon bounds, first along Y, then within each band along X."""
+    band = []
+    for piece in sorted(pieces, key=lambda p: p[axis]):
+        if band and piece[axis] > end + gap:
+            yield band
+            band = []
+        end = max(end, piece[axis + 1]) if band else piece[axis + 1]
+        band.append(piece)
+    if band:
+        yield band
+
+
+def _mos_pieces(masks):
+    pieces = []
+    for k, polygons in masks.items():
+        for p in polygons:
+            b = p.bbox()
+            pieces.append((b.left, b.right, b.bottom, b.top, k, p))
+    return pieces
+
+
+def _mostly_unique(masks, contacts, gap):
+    """Can we prove that over half of all polygons are in groups with no translated match?"""
+    def size(piece):
+        x0, x1, y0, y1, layer, _ = piece
+        return layer, x1 - x0, y1 - y0
+
+    cuts = contacts.non_squares()
+    pieces = _mos_pieces({"GC": masks["GC"], "WN": masks["WN"], "CO": cuts.each()})
+    counts = Counter(map(size, pieces))
+
+    def unique(piece):
+        # GC and WN are complete. No omitted square CO has unequal spans.
+        layer, w, h = size(piece)
+        return (layer != "CO" or w != h) and counts[layer, w, h] == 1
+
+    # Adding polygons can join bands but cannot split them. A group with a
+    # unique polygon has to stay, along with everything that joins it.
+    fixed = 0
+    rows, tops = [], []
+    for row in _mos_bands(pieces, 2, gap):
+        left, right = [], []
+        for group in _mos_bands(row, 0, gap):
+            if any(map(unique, group)):
+                fixed += sum(p[4] != "CO" for p in group)
+                left.append(group[0][0] - gap)
+                right.append(max(p[1] for p in group) + gap)
+        if right:
+            rows.append((row[0][2] - gap, left, right))
+            tops.append(max(p[3] for p in row) + gap)
+
+    # If few sampled polygons are fixed, group all masks without a separate pass over CO.
+    if 2 * fixed <= len(pieces):
+        return False
+    # Use all five masks, including the omitted active areas and square cuts.
+    # Exactly half can still meet the threshold for representative checks.
+    half = sum(map(len, masks.values())) // 2
+    if fixed > half:
+        return True
+    if fixed + len(masks["CO"]) <= half:
+        return False
+    if len(rows) == 1 and len(rows[0][1]) == 1:
+        bottom, left, right = rows[0]
+        b = contacts.bbox()
+        if left[0] <= b.left and b.right <= right[0] and bottom <= b.bottom and b.top <= tops[0]:
+            return True
+
+    # Count each whole cut at most once, including the non-square ones.
+    # Its left and bottom bounds suffice to prove membership in both bands.
+    for cut in masks["CO"]:
+        b = cut.bbox()
+        i = bisect_left(tops, b.bottom)
+        if i == len(rows):
+            continue
+        bottom, left, right = rows[i]
+        j = bisect_left(right, b.left)
+        if bottom <= b.bottom and j < len(left) and left[j] <= b.left:
+            fixed += 1
+            if fixed > half:
+                return True
+    return False
+
+
+def _mos_groups(masks, gap):
+    """Split whole polygons by bounds. Keep candidates that could halve the polygon count."""
+    pieces = _mos_pieces(masks)
+    # Size and sums of relative coordinates can rule out a match cheaply.
+    # Only exact polygon equality in _repeated_masks can establish one.
+    sizes = {}
+    for row in _mos_bands(pieces, 2, gap):
+        for group in _mos_bands(row, 0, gap):
+            x, y = group[0][0], min(piece[2] for piece in group)
+            total = sum(p[0] + p[1] + p[2] + p[3] for p in group) - 2 * len(group) * (x + y)
+            size = len(group), max(p[1] for p in group) - x, max(p[3] for p in group) - y, total
+            sizes.setdefault(size, []).append((x, y, group))
+    return sizes.values() if 2 * sum(size[0] for size in sizes) <= len(pieces) else ()
+
+
+def _spacing_poly(r):
+    """Keep the edges of an already merged gate for GA.AN and GA.AP."""
+    gc, gr = r["GC"], r["GR"]
+    if (gr.is_empty() and gc.merged_semantics and gc.is_merged()
+            and all(r[k].non_rectilinear().is_empty() for k in ("GC", "AN", "AP"))
+            and not any(p.holes() or p.prop_id for p in gc.each())):
+        # Otherwise the separation check re-merges the primary polygons in
+        # every search window. Only change a private copy. Keep the original
+        # local clipping and rounding for diagonal edges.
+        gate = gc.dup()
+        gate.merged_semantics = False
+        return gate
+    return gc + gr
+
+
+def _standard_cuts(cuts, size):
+    # A square CO can be clipped by active. Check the actual intersection.
+    # Different properties can keep touching cuts apart on merge.
+    return (cuts.merged_semantics and cuts.is_merged() and cuts.non_squares().is_empty()
+            and cuts.with_bbox_width(size, True).is_empty()
+            and not any(p.prop_id for p in cuts.each()))
+
+
+class _Diffusions:
+    """One classification of the active polygons for a single pass of the MOS rules."""
+
+    def __init__(self, regions):
+        self.regions, self.parts, self.active = regions, {}, None
+
+    def split(self, layer):
+        # Read the layers even on a hit. Each rule records its own dependencies in Reads.
+        region, gate = self.regions[layer], self.regions["GC"]
+        if layer not in self.parts:
+            self.parts[layer] = region.split_interacting(gate)
+        return self.parts[layer]
+
+    def ordinary(self):
+        pm, nm = self.split("AP")[0], self.split("AN")[0]
+        well, esd = self.regions["WN"], self.regions["ESD"]
+        if self.active is None:
+            self.active = ((pm & well) + (nm - well)) - esd
+        return self.active
+
+
 class DeviceRules(ProcessRules):
     """Device dimensions, resistors, capacitors and the TapeOut policy.
 
@@ -235,8 +385,9 @@ class DeviceRules(ProcessRules):
     def _device_sizes(self, r):
         gc = r["GC"]
         if not gc.is_empty():
+            ordinary = gc - r["ESD"]
             for layer in ("AP", "AN"):
-                channel = r[layer] & (gc - r["ESD"])
+                channel = r[layer] & ordinary
                 if not channel.is_empty():
                     yield from self._channel_sizes(r[layer], channel, layer, layer, (3.4, 60), (1, 30), gc)
         yield from self._resistor(r, "AR")
@@ -415,15 +566,16 @@ class DeviceRules(ProcessRules):
                             "from end to end", "CO", cut.bbox())
 
     @rule_part
-    def _mos_tapeout(self, r):
+    def _mos_tapeout(self, r, diff):
         """ERMP08/11 and ERMN09/12 of 04_TapeOut.drc on one MOS polarity each."""
         poly, co = r["GC"] + r["GR"], r["CO"]
         if co.is_empty() or r["GC"].is_empty():
             return
+        outside = co.outside(poly)
         for layer, active, space_code, gate_code in (
-                ("AP", r["AP"].interacting(r["GC"]) & (r["WN"] - r["ESD"]), "ERMP08", "ERMP11"),
-                ("AN", r["AN"].interacting(r["GC"]) - r["WN"] - r["ESD"], "ERMN09", "ERMN12")):
-            cuts = co.outside(poly).inside(active)
+                ("AP", diff.split("AP")[0] & (r["WN"] - r["ESD"]), "ERMP08", "ERMP11"),
+                ("AN", diff.split("AN")[0] - r["WN"] - r["ESD"], "ERMN09", "ERMN12")):
+            cuts = outside.inside(active)
             if cuts.is_empty():
                 continue
             gate, half = poly & active, self._u(.5)
@@ -538,7 +690,9 @@ class _Reads:
 
 class Rules(DeviceRules):
     _mos_result = None
+    _preview_mos = None
     _gate_result = None
+    _gate_sites = {}
     _afloat = None  # GC without a discharge path, see _joined_gates().
 
     completion_rules = frozenset(("GA.CO", "GC.ANT"))
@@ -558,6 +712,7 @@ class Rules(DeviceRules):
                    "M1P": ("M1", "PO"), "M2P": ("M2", "PO")}
     antenna_bridges = ("AR", "GR")
     whole_masks = ("V1", "CO", "AR", "GR", "AC")
+    shape_layers = ("AC", *_AC_EDGES)
 
     def guard_masks(self):
         r = self.layers
@@ -868,6 +1023,14 @@ class Rules(DeviceRules):
     def _plates(self):
         return (self.layers["GC"] + self.layers["GR"]).covering(self.layers["AC"])
 
+    @cached_property
+    def _uncovered_ac(self):
+        # Only GC counts for AC.GC. An AC already covered by GC cannot
+        # acquire unmatched edges from a distant bend on a separate island.
+        sites = pya.Shapes()
+        sites.insert(self.layers["AC"].not_inside(self.layers["GC"]))
+        return sites
+
     def mask_change(self, layer, previous, delta):
         # Device layers follow the rules. Only a changed die interior would
         # silently select other rules for the whole layout.
@@ -1073,9 +1236,11 @@ class Rules(DeviceRules):
                     if a.layer not in ("M1", "GC") or a.label not in names or pin not in ("G", "1"):
                         continue
                     family = ("D", "S", "BG") if pin == "G" else ("2", "3")
+                    # A GC pin is grouped by its GC cluster already. An M1
+                    # pin still needs a matching gate on that same cluster.
                     if (not any(seg.startswith("port.") for seg in stem.split("/"))
                             and all(stem + "." + suffix in names for suffix in family)
-                            and physical._cluster("GC", a.point) == cluster):
+                            and (a.layer == "GC" or physical._cluster("GC", a.point) == cluster)):
                         yield a, bool(targets - {cluster})
 
     def _gate_markers(self, r):
@@ -1086,7 +1251,7 @@ class Rules(DeviceRules):
             r = {k: reg & self._die for k, reg in r.items()}
         for poly in (r["GC"] + r["GR"]).outside(r["CO"]).each_merged():
             layer = "GC" if not r["GC"].interacting(pya.Region(poly)).is_empty() else "GR"
-            yield self._detached(poly, layer), None
+            yield self._detached(poly, layer), poly.dup()
         floating = self._floating(r, chip)
         for pg in floating.each_merged():
             yield self._ungrounded(pg, chip), pg.dup()
@@ -1095,9 +1260,11 @@ class Rules(DeviceRules):
         msg = f"GA.CO {layer} detached from CO ({poly.area()*self.dbu**2:g} µm²). Connect to an M1 landing"
         return self._polygon_fault("GA.CO", msg, layer, poly)
 
-    def _ungrounded(self, poly, chip):
+    def _ungrounded(self, poly, chip, detached=None):
         target = "diffusion or pad" if chip else "diffusion, pad or top metal pin"
         msg = f"GC.ANT Floating GC ({poly.area()*self.dbu**2:g} µm²). Route via CO to {target}"
+        if detached is not None:
+            return detached._replace(rule="GC.ANT", message=msg)
         return self._polygon_fault("GC.ANT", msg, "GC", poly)
 
     def _geometry(self, layers):
@@ -1108,9 +1275,19 @@ class Rules(DeviceRules):
 
     @cached_property
     def _mos_inputs(self):
-        return self.dbu, self._geometry(("CO", "GC", "AN", "AP", "WN", "ESD", "GR"))
+        return self.dbu, self._geometry(_MOS_INPUTS)
 
     def _checked_gates(self, physical):
+        # An ordinary placement can have no way out of GC except through CO.
+        # Test the whole layout, even point contacts far from the moving device.
+        # If none touch, GA.CO and GC.ANT see the exact same islands. Keep this
+        # shortcut out of the full check and its cache.
+        r = self.layers
+        if (self._preview_mos is not None and self._die is None and "GC" not in self.tech.labels
+                and r["GR"].is_empty() and r["GC"].interacting(r["CO"]).is_empty()):
+            detached = tuple((self._detached(p, "GC"), p.dup()) for p in r["GC"].each_merged())
+            return detached + tuple((self._ungrounded(p, False, issue), p) for issue, p in detached)
+
         # Only CO and V1 connect M1 to the rest of the antenna graph.
         # Compare whole, merged islands from BOTH layouts. Even a distant
         # edit to a connected wire changes one of these complete polygons.
@@ -1138,7 +1315,8 @@ class Rules(DeviceRules):
         if contact and not all(r[k].interacting(new).is_empty() for k in ("AN", "AP")):
             return None
         if self._afloat is None:
-            self._afloat = pya.Region([p for _, p in self._checked_gates(physical) if p is not None])
+            # GA.CO also carries an outline, which can include detached GR.
+            self._afloat = pya.Region([p for v, p in self._checked_gates(physical) if v.rule == "GC.ANT"])
         found = []
         poly = r["GC"] if r["GR"].is_empty() else (r["GC"] + r["GR"]).merged()
         for p in (poly.interacting(new) + new).merged().interacting(new).outside(r["CO"]).each_merged():
@@ -1162,9 +1340,20 @@ class Rules(DeviceRules):
         inside = _points_in(list(terminals))
         pending = {}
         ungrounded = set()
+        sites, detached = {}, {}
         for issue, poly in markers:
             issue = issue._replace(box=issue.box.dup())
-            gates = [] if poly is None else inside(poly)
+            if issue.rule == "GA.CO":
+                # A bare gate is still listed until wired. Identify its complete
+                # island in device coordinates only for comparing two full reports.
+                if not preview and issue.layer == "GC" and physical.bodies:
+                    gates = detached[poly] = inside(poly)
+                    site = physical.bodies.at_terminals(gates, poly) if gates else None
+                    if site:
+                        sites[issue] = site, gates, poly
+                yield issue
+                continue
+            gates = detached[poly] if poly in detached else inside(poly)
             ungrounded.update(a.label for a in gates)
             if gates and all(terminals[a] for a in gates):
                 for a in gates:
@@ -1174,8 +1363,58 @@ class Rules(DeviceRules):
             else:
                 yield issue
         if not preview:
+            self._gate_sites = sites
             self._pending = pending
             self._grounded = {a.label for a in terminals} - ungrounded
+
+    def completion_identity(self, fault):
+        site = self._gate_sites.get(fault)
+        return site[0] if site else None
+
+    def extended_completion(self, fault, current, previous):
+        if fault.layer != "GC" or self._die is not None:
+            return None
+        # Only GC was removed. Follow the whole island in both directions.
+        # A split, even at a kissing corner, cannot identify the same wire.
+        small = self.layers["GC"].interacting(pya.Region(fault.box))
+        if small.count() != 1:
+            return None
+        large = previous.layers["GC"].interacting(small)
+        if large.count() != 1 or self.layers["GC"].interacting(large).count() != 1:
+            return None
+        if any(r.merged(True, 1).count() != 1 for r in (small, large)):
+            return None
+        if not large.interacting(self.layers["CO"] + self.layers["GR"]).is_empty():
+            return None
+        short, = small.each()
+        extended, = large.each()
+        if short.holes() or extended.holes() or short.area2() >= extended.area2():
+            return None
+        point = short.point_hull(0)
+        owners = current.probe("GC", point)
+        if len(owners) != 1 or owners != previous.probe("GC", point):
+            return None
+        # Only wire tags. A device pin needs its own identity, even on the same net.
+        net, = owners
+        for state in (current, previous):
+            if any(a.label != "wire" for a in state._groups[net][state._cluster("GC", point)]):
+                return None
+
+        def marker(poly):
+            return self._detached(poly, "GC") if fault.rule == "GA.CO" else self._ungrounded(poly, False)
+
+        return marker(extended) if marker(short) == fault else None
+
+    def completion_step(self, fault, previous, *, undo):
+        # The same pins must still be on this gate. A new polygon on
+        # another gate cannot explain why this one is unfinished.
+        site, gates, poly = self._gate_sites[fault]
+        if not previous.bodies or not all(a in previous.given for a in gates):
+            return False
+        if previous.bodies.at_terminals(gates, poly) != site:
+            return False
+        old, new = (self.layers, previous.layers) if undo else (previous.layers, self.layers)
+        return any(not (new[k] - old[k]).interacting(pya.Region(poly)).is_empty() for k in ("GC", "CO"))
 
     @in_place_order
     def completion(self, physical, additions=None):
@@ -1210,6 +1449,43 @@ class Rules(DeviceRules):
             if used <= same:
                 self._parts.setdefault(name, (used, issues))
 
+    def preview_move(self, previous):
+        """Recheck whole groups of ordinary transistors around a placement.
+
+        Start with *both* versions of every changed polygon, even when an
+        island has split or merged. Follow whole polygons until a clear band
+        separates the group from everything else. Beyond it the exact same
+        masks have already passed these rules. Connectivity, antenna checks
+        and the other parts of the deck still see the entire layout.
+        """
+        self._preview_mos = None
+        if (self.layers["GC"].count() < 16  # Small cells are cheap to check whole.
+                or self.tech is not previous.tech or not previous._mos_result
+                or self.dbu != previous.dbu or self.grid != previous.grid):
+            return
+        checked, gaps, contacts = previous._mos_result
+        if gaps or contacts or checked != (previous._mos_inputs, previous.grid, previous._geometry(("AR", "AC"))):
+            return
+        if any(not state.layers[k].is_empty() for state in (self, previous) for k in _SPECIAL_MASKS):
+            return
+        box = pya.Box()
+        for k in _MOS_MASKS:
+            old, new = previous.layers[k], self.layers[k]
+            box += old.not_members_of(new).bbox() + new.not_members_of(old).bbox()
+        if box.empty():
+            return  # _checked_mos can use the previous result unmodified.
+
+        # Keep long gates and wells whole. Give up on a chain that keeps growing.
+        reach = self._mos_reach()
+        for _ in range(4):
+            window = pya.Region(box.enlarged(reach))
+            near = {k: self.layers[k].interacting(window) for k in _MOS_MASKS}
+            larger = sum((r.bbox() for r in near.values()), box)
+            if larger == box:
+                self._preview_mos = {**self.layers, **near}
+                break
+            box = larger
+
     @cached_property
     def _copies(self):
         """The polygons of a layer as detached values."""
@@ -1232,14 +1508,118 @@ class Rules(DeviceRules):
             self._parts[name] = frozenset(reads.used), found
         return detached(self._parts[name][1])
 
+    def _mos_reach(self):
+        # Without the special masks the largest spacing is 2.8 µm. Diode
+        # width is 3.6 µm and gate endcaps can reach 2.4 + 1.2 µm + one DBU.
+        return max(self._u(_DIODE_WIDTH), self._u(2.4) + self._u(1.2)) + 1
+
+    def _routing_addition(self):
+        """A cost estimate only. A failed rule has to run again on the whole layout."""
+        if not self._mos_result:
+            return False
+        ((dbu, previous), grid, special), gaps, contacts = self._mos_result
+        if dbu != self.dbu or grid != self.grid or any(special):
+            return False
+        if len({v.rule for issues in (gaps, contacts) for v in issues}) > 1:
+            return False
+        # Even one new gate across active can break every group of rules.
+        # Try only one extra routing polygon, leaving all others unchanged.
+        changes = [(k, a, b) for k, a, b in zip(_MOS_INPUTS, previous, self._mos_inputs[1]) if a != b]
+        if len(changes) != 1:
+            return False
+        layer, old, new = changes[0]
+        if layer not in ("GC", "CO") or len(new) != len(old) + 1:
+            return False
+        added = set(new).difference(old)
+        if len(added) != 1:
+            return False
+        wire = pya.Region(added.pop())
+        return all(wire.interacting(self.layers[k]).is_empty() for k in ("AN", "AP"))
+
+    def _repeated_masks(self):
+        """One copy of each isolated group in *this* extraction, at its original position.
+
+        Only the ordinary gate and contact rules are local to these five masks.
+        Leave the full reach on BOTH sides of a split. A single long gate or
+        well spanning the gap keeps the groups together. Compare all polygons
+        by value after a grid translation, including the layer of each one.
+        """
+        r = self.layers
+        if (r["CO"].count() < _MOS_GROUP_THRESHOLD or any(not r[k].is_empty() for k in _SPECIAL_MASKS)
+                or not self._routing_addition()):
+            # Small cells are cheap to check whole. Special devices need other rules.
+            return
+        masks = dict(zip(_MOS_MASKS, self._geometry(_MOS_MASKS)))
+        # Subtracting any two coordinates must still fit a signed DBU.
+        bounds = pya.Box(-(1 << 30), -(1 << 30), (1 << 30) - 1, (1 << 30) - 1)
+        for k, polygons in masks.items():
+            region = r[k]
+            if not polygons:
+                continue
+            if not region.merged_semantics or not region.is_merged() or not region.bbox().inside(bounds):
+                return
+        gap = 2 * self._mos_reach()
+        if len(masks["GC"]) >= _MOS_GROUP_THRESHOLD and _mostly_unique(masks, r["CO"], gap):
+            return
+        candidates = _mos_groups(masks, gap)
+        if not candidates:
+            return
+        if any(not r[k].non_rectilinear().is_empty() or not r[k].grid_check(self.grid, self.grid).is_empty()
+               for k in _MOS_MASKS):
+            return
+        if any(p.holes() or p.prop_id for polygons in masks.values() for p in polygons):
+            return
+        keep = {k: [] for k in _MOS_MASKS}
+        for groups in candidates:
+            seen = set()
+            for x, y, group in groups:
+                if len(groups) > 1:
+                    # One sorted tuple per layer in the same order for every group.
+                    local = {k: [] for k in _MOS_MASKS}
+                    for _, _, _, _, k, p in group:
+                        local[k].append(p.moved(-x, -y))
+                    key = tuple(tuple(sorted(ps)) for ps in local.values())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                for _, _, _, _, k, p in group:
+                    keep[k].append(p)
+        # Rebuilding regions pays off only if enough work disappears.
+        if 2 * sum(map(len, keep.values())) <= sum(map(len, masks.values())):
+            return {**r, **{k: pya.Region(ps).merged() for k, ps in keep.items()}}
+
+    def _mos_findings(self, r):
+        diff = _Diffusions(r)
+        return tuple(self._gate_clearance(r, diff)), tuple(self._contact_rules(r, diff))
+
+    def _full_mos(self):
+        r = self.layers
+        groups = self._repeated_masks()
+        if groups is not None:
+            # Reads records each @rule_part separately. Only these local rules
+            # can pass by translation. A rule that finds even one fault runs
+            # on the original masks for the exact marker order and multiplicity.
+            local = {"_gate_clearance", "_special_contacts", "_mos_contacts",
+                     "_device_sizes", "_poly_rules", "_mos_tapeout"}
+            parts = {}
+            outside = r.keys() - (_MOS_MASKS + _SPECIAL_MASKS)
+            self._mos_findings(Reads(groups, parts, outside))
+            # Reads uses None for any part which read an outside layer.
+            passed = {name: part for name, part in parts.items() if name in local and part[1] == ()}
+            r = Reads(r, passed, ())
+        return self._mos_findings(r)
+
     def _checked_mos(self, r):
         # Local previews and full checks use the same rules. Only the latter
         # can reuse results from the exact same input polygons.
+        if r is self.layers and self._preview_mos is not None:
+            r = self._preview_mos
         if r is not self.layers:
-            return self._gate_clearance(r), self._contact_rules(r)
+            diff = _Diffusions(r)
+            return self._gate_clearance(r, diff), self._contact_rules(r, diff)
         key = self._mos_inputs, self.grid, self._geometry(("AR", "AC"))
         if self._mos_result is None or key != self._mos_result[0]:
-            self._mos_result = key, tuple(self._gate_clearance(r)), tuple(self._contact_rules(r))
+            self._mos_result = key, *self._full_mos()
         _, clearance, contacts = self._mos_result
 
         def markers(issues):
@@ -1247,6 +1627,55 @@ class Rules(DeviceRules):
 
         # Keep the original order, with via and metal enclosure in between.
         return markers(clearance), markers(contacts)
+
+    def shape_inputs(self, top):
+        if self.layers["AC"].is_empty():
+            return None
+        # AC is the merged primary of both checks. KLayout looks up the
+        # other polygons by their individual bounds before merging nearby
+        # hits. Keep detached values in top coordinates, including repeats.
+        shapes = {}
+        for k in _AC_EDGES:
+            index = top.layout().find_layer(*self.tech.layers[k])
+            region = pya.Region(top.begin_shapes_rec(index)) if index is not None else pya.Region()
+            shapes[k] = Counter(p.dup() for p in region.each())
+        return shapes
+
+    @cached_property
+    def _drawn(self):
+        return {k: pya.Region(list(parts.elements())) for k, parts in self.shapes.items()}
+
+    @in_place_order
+    def shape_drc(self, additions=None):
+        if not self.shapes:
+            return
+        ac = self.layers["AC"]
+        if additions and "AC" in additions:
+            ac = (ac + additions["AC"]).merged()
+        for layer, distance in _AC_EDGES.items():
+            if additions and layer not in additions and "AC" not in additions:
+                continue
+            other = self._drawn[layer]
+            if additions and layer in additions:
+                other = other + additions[layer]
+            yield from self._cap_edges({"AC": ac, layer: other}, layer, distance)
+
+    def repartitioned_drc(self, previous):
+        if not previous.shapes:
+            return
+        ac = self.layers["AC"].members_of(previous.layers["AC"])
+        for layer, distance in _AC_EDGES.items():
+            if self.shapes[layer] == previous.shapes[layer]:
+                continue
+            # Keep the current individual shapes covered by the old mask.
+            # Put back any original shape still needed to cover the rest.
+            # This changes neither the old area nor the bounds of any record.
+            current, old = self._drawn[layer].dup(), previous._drawn[layer].dup()
+            current.merged_semantics = old.merged_semantics = False
+            parts = current.inside(previous.layers[layer])
+            parts += old.not_inside(parts.merged())
+            parts.merged_semantics = True
+            yield from self._cap_edges({"AC": ac, layer: parts}, layer, distance)
 
     def _cap_edges(self, r, layer, um):
         # run.drc's != joins first edges below the limit to unmatched
@@ -1264,12 +1693,11 @@ class Rules(DeviceRules):
             msg = f"{code} set {layer} {kind} to exactly {um:g} µm along this edge"
             yield Violation(code, msg, "AC", edge.bbox(), edges=(edge,))
 
-    def _endcaps(self, r):
+    def _endcaps(self, r, diff):
         gc = r["GC"]
         if gc.is_empty() or (r["AP"].is_empty() and r["AN"].is_empty()):
             return
-        active = ((r["AP"].interacting(gc) & r["WN"]) +
-                  (r["AN"].interacting(gc) - r["WN"])) - r["ESD"]
+        active = diff.ordinary()
         if active.is_empty():
             return
         ends = (active & gc).enclosed_check(gc, self._u(2.4), False, pya.Region.Projection).polygons()
@@ -1281,13 +1709,13 @@ class Rules(DeviceRules):
             yield self._polygon_fault("GC.E2", "Extend concave gate endcap to ≥ 2.4 µm", "GC", poly)
 
     @rule_part
-    def _gate_clearance(self, r):
-        yield from self._endcaps(r)
+    def _gate_clearance(self, r, diff):
+        yield from self._endcaps(r, diff)
         if not r["ESD"].is_empty():
             # Edge contact alone can activate the octagon/trim rules. Use
             # the complete active and mask from extra_drc_windows.
-            pm = r["AP"].interacting(r["GC"]) & r["WN"] & r["ESD"]
-            nm = (r["AN"].interacting(r["GC"]) - r["WN"]) & r["ESD"]
+            pm = diff.split("AP")[0] & r["WN"] & r["ESD"]
+            nm = (diff.split("AN")[0] - r["WN"]) & r["ESD"]
             yield from self._trim("AP", "APE.XY", pm, 0.98)
             yield from self._trim("AN", "ANE.XY", nm, 0.98)
 
@@ -1297,13 +1725,13 @@ class Rules(DeviceRules):
         if not r["AR"].is_empty():
             for pair in (r["GC"] & r["WN"].covering(r["AR"])).width_check(self._u(2)).each():
                 yield self._gauge("AR.PW", "GC", "width", pair, 2)
-        gate = r["GC"] + r["GR"]
+        gate = _spacing_poly(r)
         for layer in ("AN", "AP"):
             for pair in gate.separation_check(r[layer], self._u(_GATE_ACTIVE_SPACE)).each():
                 yield self._gauge("GA." + layer, layer, "space", pair, _GATE_ACTIVE_SPACE)
 
         if not r["AC"].is_empty():
-            yield from self._cap_edges(r, "GC", 1.4)
+            yield from self._cap_edges(r, "GC", _AC_EDGES["GC"])
             well = self._wells["WC"] if r is self.layers else r["WN"].covering(r["AC"])
             other = self._non_cap_poly(r)
             for pair in other.separation_check(well, self._u(_GATE_CAP_SPACE)).each():
@@ -1357,7 +1785,7 @@ class Rules(DeviceRules):
                 yield Violation(code, msg, "CO", edge.bbox(), edges=(edge,))
 
     @rule_part
-    def _special_contacts(self, r):
+    def _special_contacts(self, r, diff):
         # 02_Device classifies intersections, not entire cuts touching a mask.
         co, gc, wn = r["CO"], r["GC"], r["WN"]
         ap, an = r["AP"], r["AN"]
@@ -1369,8 +1797,9 @@ class Rules(DeviceRules):
             bare = not (pya.Region(poly) & ap).is_empty()
             yield self._overlap("GA.BG", "GC", poly, "Draw the N well (WN) around this PMOS" if bare
                                 else "Move poly off the body contact")
-        dp = self._diode("AP", ap, gc, wn)
-        dn = self._diode("AN", an, gc, wn)
+        gated_p, ungated_p = diff.split("AP")
+        gated_n, ungated_n = diff.split("AN")
+        dp, dn = ungated_p & wn, ungated_n - wn
         for layer, other, code in (("AP", "AN", "DP"), ("AN", "AP", "DN")):
             diode = dp if layer == "AP" else dn
             for pair in diode.width_check(self._u(_DIODE_WIDTH)).each():
@@ -1380,8 +1809,8 @@ class Rules(DeviceRules):
             yield from self._separate(code + "." + other, diode, other, r[other], 2.8)
             for pair in diode.separation_check(r[layer] - diode, self._u(_DIODE_ACTIVE_SPACE)).each():
                 yield self._gauge(code + "." + layer, layer, "space", pair, _DIODE_ACTIVE_SPACE)
-        pm = ap.interacting(gc) & wn & r["ESD"]
-        nm = (an.interacting(gc) - wn) & r["ESD"]
+        pm = gated_p & wn & r["ESD"]
+        nm = (gated_n - wn) & r["ESD"]
         if not pm.is_empty() or not nm.is_empty():
             yield from self._esd_rows(r, pm, nm)
             yield from self._esd_sizes(r, pm, nm)
@@ -1434,12 +1863,12 @@ class Rules(DeviceRules):
         for pair in r["CO"].interacting(poly).enclosed_check(poly, self._u(0.8)).each():
             yield self._gauge("CO.GC", "CO", "enclosure", pair, 0.8)
 
-    def _contact_rules(self, r):
-        yield from self._special_contacts(r)
-        yield from self._mos_contacts(r)
+    def _contact_rules(self, r, diff):
+        yield from self._special_contacts(r, diff)
+        yield from self._mos_contacts(r, diff)
         yield from self._device_sizes(r)
         yield from self._poly_rules(r)
-        yield from self._mos_tapeout(r)
+        yield from self._mos_tapeout(r, diff)
         yield from self._cap_tapeout(r)
 
     def conductors(self):
@@ -1486,7 +1915,9 @@ class Rules(DeviceRules):
     def covers(self, layer):
         if layer == "GC":
             return (Cover("AR", self._u(1), None, True, ()), Cover("AC", self._u(1.4), self._u(1.4), True, ("GC",)),
-                    Cover("CO", 0, self._u(.8), True, ("GC", "GR", "AN", "AP", "AR", "AC")))
+                    Cover("CO", 0, self._u(.8), True, ("GC", "GR", "AN", "AP", "AR", "AC")),
+                    # GA.CX exempts the plate, but AC.GC wants it just as large as it is. So no wire can join it either.
+                    *([] if self.layers["AC"].is_empty() else [Cover("WC", self._u(_GATE_CAP_SPACE), None, False, ())]))
         cuts = {"M1": (("CO", .8), ("V1", 1), ("PO", 5)), "M2": (("V1", 1), ("PO", 5))}
         # Metal that touches an opening is part of the pad.
         return [Cover(mask, 0, self._u(um), mask == "PO", (layer,)) for mask, um in cuts.get(layer, ())]
@@ -1531,7 +1962,17 @@ class Rules(DeviceRules):
         # The first cut can activate a gate-edge check along the entire
         # diffusion, well outside the clearance halo of the new contact.
         halo = self._u(self.tech.halo_um)
+        devices = {p.bbox() for layer in ("AN", "AP") for p in local[layer].each_merged()}
         if "GC" in additions and not self.layers["AC"].is_empty():
+            # AC.GC checks unmatched edges against the bounds of a whole
+            # merged GC polygon. Even a distant bend can bring an AC into
+            # scope. Fetch the plate sites, not everything inside the bend.
+            if not self._uncovered_ac.is_empty():
+                added = additions["GC"]
+                joined = local["GC"].interacting(added)
+                for poly in (joined + added).each_merged():
+                    search = poly.bbox().enlarged(halo)
+                    devices.update(s.bbox() for s in self._uncovered_ac.each_touching(search))
             # The well and the poly being extended can each cover a
             # different AC far beyond the cursor halo.
             for well in local["WN"].covering(self.layers["AC"]).each_merged():
@@ -1543,7 +1984,6 @@ class Rules(DeviceRules):
             # clearances at the far end, even on a pre-existing thin cut.
             for cut in local["CO"].interacting(additions["CO"]).each_merged():
                 yield cut.bbox().enlarged(halo)
-        devices = {p.bbox() for layer in ("AN", "AP") for p in local[layer].each_merged()}
         # The value of a resistor depends on both ends and on its guard ring.
         for layer in ("AR", "GR"):
             boxes = [p.bbox() for k in additions.keys() & {"GC", "CO"} for p in additions[k].each_merged()]
@@ -1582,28 +2022,28 @@ class Rules(DeviceRules):
         return context
 
     @rule_part
-    def _mos_contacts(self, r):
+    def _mos_contacts(self, r, diff):
         """Normal MOS S/D rows, following 02_Device.drc and run.drc."""
         gc, co = r["GC"], r["CO"]
         if gc.is_empty() or co.is_empty():
             return
-        pm = r["AP"].interacting(gc) & r["WN"]
-        nm = r["AN"].interacting(gc) - r["WN"]
-        active = (pm + nm) - r["ESD"]
+        active = diff.ordinary()
         cuts = co & active
         if cuts.is_empty():
             return
         size = self._u(1)
         for pair in cuts.width_check(size).each():
             yield self._gauge("CO.WM", "CO", "cut width", pair, 1, exact=True)
-        for poly in cuts.each_merged():
-            b = poly.bbox()
-            for dimension, wrong in (("short", min(b.width(), b.height()) < size),
-                                     ("long", max(b.width(), b.height()) > size)):
-                if wrong:
-                    msg = (f"CO.WM MOS cut {b.width()*self.dbu:g} × {b.height()*self.dbu:g} µm. "
-                           f"Set the {dimension} side to 1 µm")
-                    yield Violation("CO.WM", msg, "CO", b, limit=("=", 1, None))
+        standard = _standard_cuts(cuts, size)
+        if not standard:
+            for poly in cuts.each_merged():
+                b = poly.bbox()
+                for dimension, wrong in (("short", min(b.width(), b.height()) < size),
+                                         ("long", max(b.width(), b.height()) > size)):
+                    if wrong:
+                        msg = (f"CO.WM MOS cut {b.width()*self.dbu:g} × {b.height()*self.dbu:g} µm. "
+                               f"Set the {dimension} side to 1 µm")
+                        yield Violation("CO.WM", msg, "CO", b, limit=("=", 1, None))
         for pair in cuts.isolated_check(size).each():
             yield self._gauge("CO.SM", "CO", "space", pair, 1, exact=True)
 
@@ -1612,7 +2052,10 @@ class Rules(DeviceRules):
         # projected gaps up to and including the limit (integer DBU).
         sides = active.edges().interacting(gc)
         ends = cuts.edges().enclosed_check(sides, self._u(1.8) + 1, False, pya.Edges.Projection).polygons()
-        gaps = cuts.space_check(size + 1, False, pya.Region.Projection).polygons()
+        # A square cannot have an internal gap. Check every pair of
+        # distinct cuts without merging each neighbourhood again.
+        spacing = cuts.isolated_check if standard else cuts.space_check
+        gaps = spacing(size + 1, False, pya.Region.Projection).polygons()
         supports = ends + gaps
         supports.merged_semantics = False
         for cut in cuts.not_interacting(supports, 2).each():
@@ -1693,7 +2136,7 @@ class Rules(DeviceRules):
             for poly in (wells[well] & r[layer]).each():
                 yield self._overlap(code, layer, poly, f"Move {layer} outside {well}")
         if not r["AC"].is_empty():
-            yield from self._cap_edges(r, "AN", 2.8)
+            yield from self._cap_edges(r, "AN", _AC_EDGES["AN"])
             for poly in (r["AC"] - (r["AN"] & wells["WC"]).holes()).each():
                 yield self._polygon_fault("AC.R1", "Surround AC with a closed AN ring inside WC", "AC", poly)
         yield from self._separate("AR.AN", r["AR"], "AN", r["AN"], 4)

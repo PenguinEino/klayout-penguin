@@ -6,7 +6,7 @@ another net, stays so whatever is drawn next. Everything else can still be
 completed by a later point and is only shown. The finished shape gets the
 complete check in any case.
 """
-from . import budget, click_window, stock_delete, stock_draw, stock_preview
+from . import budget, click_window, stock_delete, stock_draw, stock_preview, twisted
 from .tech import Violation, pya
 
 START_LIMIT = 0.25  # seconds of CPU time for all directions of a first point
@@ -169,7 +169,7 @@ def _outline(hooks, path):
         path.round, path.bgn_ext = False, 0
     whole = path.dup()
     path.end_ext = 0
-    if hooks.ed.snaps and hooks.panel.snap.checked:
+    if hooks.ed.snaps:
         # A short last segment may have a grid outline only with its cap. That is what would be drawn.
         for candidate in (path, whole):
             try:
@@ -250,16 +250,32 @@ def _corner(hooks, point):
 def _edges(hooks, path, confirm=True):
     """A violation of the fixed edges, on whichever side the interior will be."""
     points = list(path.each_point())
-    edges = pya.Edges([pya.Edge(a, b) for a, b in zip(points, points[1:]) if a != b])
+    fixed = [pya.Edge(a, b) for a, b in zip(points, points[1:]) if a != b]
+    edges = pya.Edges(fixed)
     if edges.is_empty():
         return None
     found = _every(hooks, ((list(side(1).merged().each()), None) for side in (edges.extended_in, edges.extended_out)))
-    if not found:
-        return None
 
     def gap(item):
         a_b = item[0].edges
         return pya.EdgePair(*a_b).distance() if len(a_b) == 2 else 0
-    # The side that faces away from the other net shows the real distance.
-    fault, shapes, _ = max(found, key=gap)
-    return _confirm(hooks, shapes) if confirm else fault
+
+    if found:
+        # Keep a proven short or spacing measurement even at a crossing.
+        # The side facing away from the other net shows the real distance.
+        fault, shapes, _ = max(found, key=gap)
+        if confirm:
+            fault = _confirm(hooks, shapes)
+        if fault:
+            return fault
+    if hooks.ed.stops_drawing and len(fixed) >= 3:
+        # No later click can undo a crossing of two fixed edges. The
+        # provisional closing edge is absent, and meeting at a vertex
+        # (including a return to the first point) is not a crossing.
+        last = fixed[-1]
+        for edge in fixed[:-2]:
+            if (last.side_of(edge.p1) * last.side_of(edge.p2) < 0
+                    and edge.side_of(last.p1) * edge.side_of(last.p2) < 0):
+                at = last.crossing_point(edge)
+                return twisted.fault(hooks.layer, pya.Box(at, at))
+    return None

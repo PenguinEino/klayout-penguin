@@ -289,6 +289,29 @@ class PasteKey(unittest.TestCase):
                 press("Z", CONTROL)
                 self.assertEqual(self.top.child_instances(), count)
 
+    def test_held_hierarchy(self):
+        """The hierarchy menu leaves the native Paste or Duplicate transaction open for its click."""
+        count = self.cell()
+        before = verify.revision(self.top)
+        origin, = [i.trans.disp for i in self.top.each_inst()]
+        for how in ("paste", "duplicate"):
+            with self.subTest(how):
+                self.view.max_hier()
+                self.hold(how)
+                self.mouse(0, -11, click=False)
+                applied, = hooks.move.applied
+                expected = origin + pya.ICplxTrans.from_s(applied).disp
+                self.assertLess(expected.y, 0)
+                window.call_menu("cm_max_hier_1")
+                self.assertEqual(self.view.max_hier_levels, 1)
+                self.assertTrue(self.view.is_transacting())
+                self.mouse(0, -11, motion=False)
+                self.assertFalse(self.view.is_transacting())
+                self.assertEqual(self.top.child_instances(), count + 1)
+                self.assertCountEqual([i.trans.disp for i in self.top.each_inst()], [origin, expected])
+                press("Z", CONTROL)
+                self.assertEqual(verify.revision(self.top), before)
+
     def test_other_commands_while_held(self):
         """Files, tabs and other edits do not see a cell which is not placed yet. They end it as Esc does."""
         count = self.cell()

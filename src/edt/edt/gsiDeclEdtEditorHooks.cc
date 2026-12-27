@@ -22,6 +22,7 @@
 
 
 #include <cmath>
+#include <memory>
 #include "gsiDecl.h"
 #include "edtEditorHooks.h"
 #include "edtShapeService.h"
@@ -33,6 +34,16 @@
 
 namespace gsi
 {
+
+struct CancelCommand
+{
+  explicit CancelCommand (lay::LayoutViewBase *view)
+    : source (view), mode (view->mode_name ()) { }
+
+  tl::weak_ptr<lay::LayoutViewBase> source;
+  std::string mode;
+  bool completed = false;
+};
 
 class EditorHooksImpl
   : public edt::EditorHooks
@@ -88,6 +99,38 @@ public:
       edt::EditorHooks::commit_shapes ();
     }
   }
+
+  bool shape_rolled_back () const { return m_shape_rolled_back; }
+
+  void end_with_result (bool rolled_back)
+  {
+    //  Expose the result only to this hook's matching callback. Restore
+    //  the enclosing callback's state even on exceptions or nested edits.
+    tl::shared_ptr<EditorHooksImpl> keep_alive (this);
+    struct Restore {
+      bool &value;
+      bool previous;
+      ~Restore () { value = previous; }
+    } restore { m_shape_rolled_back, m_shape_rolled_back };
+    m_shape_rolled_back = rolled_back;
+    if (rolled_back) {
+      // A reentrant rejection, even at the same location, cannot be
+      // dismissed by a Cancel which started before this transaction.
+      cancel_command.reset ();
+    }
+    end_create_shapes ();
+  }
+
+  std::weak_ptr<CancelCommand> cancel_command;
+  bool notifying_cancel = false;
+  bool shape_cancelled (const lay::LayoutViewBase *view, const std::string &mode) const
+  {
+    auto command = cancel_command.lock ();
+    return command && command->completed && view && view == command->source.get () && mode == command->mode;
+  }
+
+  void cancelled (const std::string &) { }
+  gsi::Callback f_cancelled;
 
   virtual void end_create_shapes ()
   {
@@ -251,6 +294,7 @@ public:
   gsi::Callback f_veto_delete;
   gsi::Callback f_constrain;
   gsi::Callback f_constrain_instance;
+  gsi::Callback f_constrain_instance_move;
   gsi::Callback f_path_polygon;
   gsi::Callback f_path_route;
   gsi::Callback f_begin_create_shapes;
@@ -274,6 +318,9 @@ public:
   gsi::Callback f_end_edits;
   gsi::Callback f_commit_edit;
   gsi::Callback f_end_edit;
+
+private:
+  bool m_shape_rolled_back = false;
 };
 
 static void register_editor_hooks (EditorHooksImpl *hooks, const std::string &name)
@@ -390,6 +437,13 @@ gsi::Class<EditorHooksImpl> decl_EditorHooks ("lay", "EditorHooks",
     "The same correction is requested again for the final click. Do not modify the database, reenter "
     "the editor or retain the instance handle beyond this call."
   ) +
+  gsi::callback ("constrain_instance_move", &EditorHooksImpl::unconstrained_instance, &EditorHooksImpl::f_constrain_instance_move,
+                 gsi::arg ("instance"), gsi::arg ("target"), gsi::arg ("grid"), gsi::arg ("view_trans"),
+    "@brief Optionally snap one direct instance before reporting its translation.\n"
+    "A sole hook may correct the proposed displacement in micrometers before transformed. "
+    "An empty correction leaves the usual callbacks in place. The instance is at its original "
+    "position. Do not modify the layout, retain the instance or reenter the editor."
+  ) +
   gsi::callback ("path_route", &EditorHooksImpl::keep_segment, &EditorHooksImpl::f_path_route,
                  gsi::arg ("path"), gsi::arg ("view_trans"),
     "@brief Optionally supply all points of a guarded path in Add mode, with new bends before the pointer.\n"
@@ -431,6 +485,19 @@ gsi::Class<EditorHooksImpl> decl_EditorHooks ("lay", "EditorHooks",
   gsi::callback ("commit_shapes", &EditorHooksImpl::commit_shapes, &EditorHooksImpl::f_commit_shapes,
     "@brief Shape creation protocol - commit new objects\n"
     "See \\begin_create_shapes for a description of the protocol."
+  ) +
+  gsi::method ("shape_rolled_back", &EditorHooksImpl::shape_rolled_back,
+    "@brief True during \\end_create_shapes if the editor's nonempty drawing transaction was rolled back.\n"
+    "A cancellation or a veto before the transaction starts does not count."
+  ) +
+  gsi::callback ("cancelled", &EditorHooksImpl::cancelled, &EditorHooksImpl::f_cancelled, gsi::arg ("mode"),
+    "@brief An explicit Cancel command has completed in the current view.\n"
+    "@param mode The tool active when the command started.\n"
+    "Switching tools and other implicit cancellations do not invoke this callback."
+  ) +
+  gsi::method ("shape_cancelled", &EditorHooksImpl::shape_cancelled, gsi::arg ("view"), gsi::arg ("mode"),
+    "@brief True during Cancel notification for the original view and tool, unless a new shape rolled back.\n"
+    "Available to participating hooks from the first \\cancelled callback to the last."
   ) +
   gsi::callback ("end_create_shapes", &EditorHooksImpl::end_create_shapes, &EditorHooksImpl::f_end_create_shapes,
     "@brief Shape creation protocol - finish session\n"
@@ -792,6 +859,73 @@ wants_shape_veto (EditorHooks *hook)
   return impl && impl->f_veto_shapes.can_issue ();
 }
 
+void
+EditorHooks::finish_create_shapes (bool rolled_back)
+{
+  if (auto impl = dynamic_cast<gsi::EditorHooksImpl *> (this)) {
+    impl->end_with_result (rolled_back);
+  } else {
+    end_create_shapes ();
+  }
+}
+
+std::function<void ()>
+EditorHooks::prepare_cancel (lay::LayoutViewBase *view)
+{
+  if (! view || ! view->active_cellview ().is_valid ()) {
+    return {};
+  }
+
+  // The drawing may already have closed its hooks after a failed commit,
+  // without receiving another mouse move before Cancel.
+  auto tech = view->active_cellview ()->layout ().technology ();
+  auto hooks = get_editor_hooks (tech ? tech->name () : std::string ());
+  auto command = std::make_shared<gsi::CancelCommand> (view);
+  std::vector<tl::weak_ptr<gsi::EditorHooksImpl>> pending;
+  for (auto h = hooks.begin (); h != hooks.end (); ++h) {
+    auto impl = dynamic_cast<gsi::EditorHooksImpl *> (h.operator-> ());
+    // A nested Cancel must not replace a notification still due for the
+    // original tool. A later shape rollback releases that association.
+    if (impl && ! impl->notifying_cancel && impl->cancel_command.expired () && impl->f_cancelled.can_issue ()) {
+      impl->cancel_command = command;
+      pending.emplace_back (impl);
+    }
+  }
+  if (pending.empty ()) {
+    return {};
+  }
+
+  return [command, pending = std::move (pending)] () mutable {
+    // Publish the outcome before an observer can process events, switch
+    // tabs, or start another edit which would display the old rejection.
+    command->completed = true;
+    for (auto &target : pending) {
+      if (! command->source || command->source.get () != lay::LayoutView::current ()) {
+        return;
+      }
+      tl::shared_ptr<gsi::EditorHooksImpl> hook (target.get ());
+      if (! hook || hook->cancel_command.lock () != command || ! hook->f_cancelled.can_issue ()) {
+        continue;
+      }
+      // A listener can explicitly cancel its own new drawing. Deliver that
+      // result to the other hooks without calling this listener recursively.
+      hook->notifying_cancel = true;
+      try {
+        hook->f_cancelled.issue<gsi::EditorHooksImpl, const std::string &> (&gsi::EditorHooksImpl::cancelled, command->mode);
+      } catch (tl::CancelException &) {
+        // The command is already complete. Keep notifying other hooks.
+      } catch (tl::Exception &ex) {
+        tl::warn << ex.msg ();
+      } catch (...) {
+        tl::warn << "Failed to notify a Cancel observer";
+      }
+      if (hook) {
+        hook->notifying_cancel = false;
+      }
+    }
+  };
+}
+
 bool
 request_shape_veto (EditorHooks *hook, lay::CellViewRef &cv, unsigned int layer,
                     const std::vector<db::Shape> &removed, const std::vector<db::Shape> &added)
@@ -909,16 +1043,20 @@ request_point_veto (const tl::weak_collection<EditorHooks> &hooks, const std::st
 
 db::DVector
 constrain_instance (const tl::weak_collection<EditorHooks> &hooks, const db::Instance &instance,
-                    const db::DPoint &target, const db::DVector &grid, const db::CplxTrans &view_trans)
+                    const db::DPoint &target, const db::DVector &grid, const db::CplxTrans &view_trans, bool moving)
 {
   for (auto h = hooks.begin (); h != hooks.end (); ++h) {
     auto hook = dynamic_cast<const gsi::EditorHooksImpl *> (h.operator-> ());
-    if (hook && hook->f_constrain_instance.can_issue ()) {
+    if (! hook) {
+      continue;
+    }
+    const auto &callback = moving ? hook->f_constrain_instance_move : hook->f_constrain_instance;
+    if (callback.can_issue ()) {
       try {
-        db::DVector d = hook->f_constrain_instance.issue<gsi::EditorHooksImpl, db::DVector, const db::Instance &, const db::DPoint &,
-                                                         const db::DVector &, const db::CplxTrans &> (
+        db::DVector d = callback.issue<gsi::EditorHooksImpl, db::DVector, const db::Instance &, const db::DPoint &,
+                                       const db::DVector &, const db::CplxTrans &> (
           &gsi::EditorHooksImpl::unconstrained_instance, instance, target, grid, view_trans);
-        if (d != db::DVector ()) {
+        if (d != db::DVector () && std::isfinite (d.x ()) && std::isfinite (d.y ())) {
           return d;
         }
       } catch (tl::CancelException &) {

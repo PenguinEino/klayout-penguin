@@ -50,13 +50,14 @@ class PdkGrid(free.FreeEdits):
     def off(self):
         return [v for v in self.ed.base.report(drc=True) if v.rule == "ERR01"]
 
-    def on_grid(self, moved, dx, dy, step=GRID):
+    def on_grid(self, moved, dx, dy, margin=GRID):
         """How far it went, and that it is where the PDK allows it."""
-        unit = round(step / self.ed.dbu)
+        unit = round(GRID / self.ed.dbu)
         self.assertEqual((moved.x % unit, moved.y % unit), (0, 0), str(moved))
         far = max(abs(moved.x * self.ed.dbu - dx), abs(moved.y * self.ed.dbu - dy))
-        # Both ends are whole pixels, and Smart snap may take up to ten more.
-        near = step + (12 if dock.snap.checked else 2) / self.view.viewport_trans().mag
+        # The distance allowance for a pair of clicks does not set the
+        # manufacturing grid. Snapped boxes check each corner separately.
+        near = margin + (12 if dock.snap.checked else 2) / self.view.viewport_trans().mag
         self.assertLessEqual(far, near, f"{moved} instead of ({dx}, {dy}) µm")
         self.assertFalse(self.off())
 
@@ -103,21 +104,74 @@ class PdkGrid(free.FreeEdits):
             self.on_grid(pya.Vector(moved.right - box.right, 0), 2.013, 0)
             self.undo(before)
 
+    def grid_click(self, x, y):
+        """Predict the grid point under the logical pixel sent by StockGui.mouse."""
+        view = self.view.viewport_trans()
+        scale = self.view.viewport_width() / self.canvas.width
+        unit = round(GRID / self.ed.dbu)
+        p = view * pya.DPoint(x, y)
+        at = view.inverted() * pya.DPoint(round(p.x / scale) * scale, round(p.y / scale) * scale)
+        return round(at.x / GRID) * unit, round(at.y / GRID) * unit
+
+    def box_on_grid(self, layer, x, y, *, snap, gap=None):
+        width, height = 4.018, 6.033
+        unit = round(GRID / self.ed.dbu)
+        view = self.view.viewport_trans()
+        scale = self.view.viewport_width() / self.canvas.width
+        px = scale / view.mag
+        if gap is not None:
+            y = -gap * px
+            edge, click = [round((view * pya.DPoint(x, v)).y / scale) for v in (0, y)]
+            self.assertEqual(edge - click, gap)
+        left, bottom = self.grid_click(x, y)
+        right, top = self.grid_click(x + width, y + height)
+        self.assertEqual(dock.snap.checked, snap)
+        if snap:
+            # Alignment pulls from 8 logical pixels. Round that distance
+            # to the grid just as we rounded the two incoming points.
+            reach = round(8 * px / GRID) * unit
+            align = gap is None or gap <= 8
+            self.assertEqual(abs(bottom) <= reach, align)
+            self.assertLessEqual(abs(top - 4200), reach)
+            if align:
+                bottom = 0
+            top = 4200
+        self.assertTrue(self.draw_box("M1", x, y, width, height), dock.status.text)
+        shape = max(self.ed.top.shapes(layer).each(), key=lambda s: s.bbox().right)
+        self.assertTrue(shape.is_box())
+        box = shape.box
+        self.assertEqual((box.left, box.bottom, box.right, box.top), (left, bottom, right, top))
+        self.assertEqual((box.width(), box.height()), (right - left, top - bottom))
+        self.assertTrue(all(v % unit == 0 for v in (box.left, box.bottom, box.width(), box.height())))
+        self.assertFalse(self.off())
+        if not snap:
+            self.on_grid(box.p1 - pya.Point(), x, y)
+            self.on_grid(box.p2 - box.p1, width, height)
+        return str(shape)
+
     def test_drawing_and_pasting(self):
         self.start()
         top = self.ed.top.bbox().to_dtype(self.ed.dbu)
         x, y = top.right + 5.013, top.bottom + .027
         layer = self.ed.top.layout().find_layer(*editor.LAYERS["M1"])
-        self.assertTrue(self.draw_box("M1", x, y, 4.018, 6.033), dock.status.text)
-        box = max((s for s in self.ed.top.shapes(layer).each()), key=lambda s: s.bbox().right).bbox()
-        self.on_grid(box.p1 - pya.Point(), x, y)
-        self.on_grid(box.p2 - box.p1, 4.018, 6.033)
+        # The NAND's GC bottom and M1 top are the two independent references.
+        for name, edge in (("GC", pya.Box(178600, 0, 179600, 0)), ("M1", pya.Box(179800, 4200, 182400, 4200))):
+            index = self.ed.top.layout().find_layer(*editor.LAYERS[name])
+            shapes = pya.Region(self.ed.top.begin_shapes_rec(index))
+            self.assertIn(edge, [e.bbox() for shape in shapes.each() for e in shape.each_edge()])
+        drawn = self.box_on_grid(layer, x, y, snap=True)
         self.take(x + 2, y + 3)
         self.assertEqual(self.view.selection_size(), 1)
         self.command("cm_copy")
+        before = self.revision()
+        metal = [str(s) for s in self.ed.top.shapes(layer).each()]
         self.command("cm_paste")
         self.rest()
         self.show_all()
+        self.assertNotEqual(self.revision(), before, dock.status.text)
+        # Paste adds a second box at the same position. A merged region
+        # would look the same even if nothing had been pasted.
+        self.assertCountEqual([str(s) for s in self.ed.top.shapes(layer).each()], metal + [drawn])
         self.assertFalse(self.off())
         self.view.set_config("edit-path-width", "2")
         self.mode("path")
@@ -125,12 +179,43 @@ class PdkGrid(free.FreeEdits):
         self.show_all()
         self.view.zoom_box(pya.DBox(x - 5, y - 5, x + 30, y + 20))
         settle()
+        self.assertEqual(self.grids(), ["", f"{GRID:g}"])
+        (x0, y0), (x1, y1) = [self.grid_click(*p) for p in points]
         self.mouse(*points[0])
         self.mouse(*points[1], double=True)
         self.rest()
         self.assertNotEqual(self.revision(), before, dock.status.text)
-        path = max((s for s in self.ed.top.shapes(layer).each()), key=lambda s: s.bbox().right)
-        self.on_grid(path.bbox().p2 - path.bbox().p1, 2, 12.021, step=.1)
+        shape = max(self.ed.top.shapes(layer).each(), key=lambda s: s.bbox().right)
+        self.assertTrue(shape.is_path())
+        path, box = shape.path, shape.bbox()
+        self.assertEqual([(p.x, p.y) for p in path.each_point()], [(x0, y0), (x1, y1)])
+        # This 2 µm width spans an even number of steps. The two flush ends
+        # land independently on the 0.05 µm grid, so their distance can be odd.
+        half = round(1 / self.ed.dbu)
+        self.assertEqual((path.width, path.bgn_ext, path.end_ext, path.is_round()), (2 * half, 0, 0, False))
+        self.assertEqual(path.width % (2 * round(GRID / self.ed.dbu)), 0)
+        self.assertEqual((box.left, box.bottom, box.right, box.top), (x0 - half, y0, x1 + half, y1))
+        self.on_grid(box.p2 - box.p1, 2, 12.021, margin=.1)
+
+    def test_box_pull(self):
+        """#618 Each first click starts without a held guide. The ninth pixel is outside."""
+        self.start()
+        self.addCleanup(setattr, dock.snap, "checked", dock.snap.checked)
+        top = self.ed.top.bbox().to_dtype(self.ed.dbu)
+        x, y = top.right + 5.013, top.bottom + .027
+        layer = self.ed.top.layout().find_layer(*editor.LAYERS["M1"])
+        before = self.revision()
+        for snap, gaps in ((False, (None, 7, 8, 9)), (True, (7, 8, 9))):
+            dock.snap.checked = snap
+            for gap in gaps:
+                # Record a failed comparison before undoing its drawing.
+                try:
+                    with self.subTest(snap=snap, pixels=gap):
+                        self.mode("select")
+                        self.box_on_grid(layer, x, y, snap=snap, gap=gap)
+                finally:
+                    if self.revision() != before:
+                        self.undo(before)
 
     def test_the_arrow_keys(self):
         self.start()

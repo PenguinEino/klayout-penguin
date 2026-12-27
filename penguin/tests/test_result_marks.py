@@ -7,11 +7,13 @@ Pictures of every selected row are kept in PENGUIN_RESULTS.
 from collections import Counter
 import os
 from pathlib import Path
+import random
 import re
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import pya
 from penguin import deck_rules, dimension, editor, explain, reports, result_marks, schematic, ui, wording
@@ -554,6 +556,48 @@ class ResultMarks(unittest.TestCase):
         self.assertEqual(text("M1.S1", "M1 Smin < 1.4"), ("M1 clearance", ("≥", 1.4, "space", "<")))
         self.assertEqual(text("X", "V1-M1 Emin < 1.0"), ("M1 enclosure of V1", ("≥", 1.0, "enclosure", "<")))
         self.assertEqual(explain.unknown("", "").brief, "cause unknown")
+
+
+class RulePlaces(unittest.TestCase):
+    def test_index_preserves_first_match_and_every_marker(self):
+        """Against the report-order scan, including duplicate, nested and changing measured boxes."""
+        rng = random.Random(91)
+
+        def place(i):
+            x, y = (rng.randrange(12) * 3 for _ in "xy")
+            box = B(x, y, x + rng.randrange(10), y + rng.randrange(10))
+            return reports.Finding(str(i), "", "top", box, measure=None if i % 2 else .7, items=frozenset([i]))
+
+        for _ in range(30):
+            before = [place(i) for i in range(40)]
+            more = [place(i) for i in range(40, 130)]
+            expected = before.copy()
+            for new in more:
+                if any(p.box.enlarged(1).touches(new.box) for p in before):
+                    for i, old in enumerate(expected):
+                        if explain._same_place(old.box, new.box):
+                            first, other = (new, old) if old.measure is None else (old, new)
+                            expected[i] = first._replace(items=old.items | new.items,
+                                                         also=(*first.also, other._replace(also=()), *other.also))
+                            break
+                    else:
+                        expected.append(new)
+                else:
+                    expected.append(new)
+            explain._combine(before, more)
+            self.assertEqual(before, expected)
+
+    def test_repeated_gaps_only_compare_nearby_markers(self):
+        def gaps(code, start):
+            return [reports.Finding(code, "", "top", B(x * 20, 0, x * 20 + 4, 9), items=frozenset([start + x]))
+                    for x in range(1000)]
+
+        known = gaps("M1.S1", 0)
+        with patch.object(explain, "_same_place", wraps=explain._same_place) as compare:
+            explain._combine(known, gaps("ER0045", 1000)[::-1])
+        self.assertEqual(compare.call_count, 1000)
+        self.assertEqual([p.items for p in known], [{i, 1000 + i} for i in range(1000)])
+        self.assertTrue(all(len(p.also) == 1 for p in known))
 
 
 if __name__ == "__main__":

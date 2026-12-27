@@ -7,14 +7,16 @@ from pathlib import Path
 import statistics
 import sys
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import pya
-from penguin import editor, move_guides, ratsnest, schematic, stock_candidate, stock_preview, ui
+from penguin import editor, move_guides, probe_targets, ratsnest, schematic, stock_candidate, stock_preview, ui
 from penguin.physical import Physical
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1] / "xschem")]
-from test_stock_gui import settle, window, qt, app, B, R
+from test_stock_gui import ctrl, settle, window, qt, app, B, R
 from test_stock_instance import StockInstance as Base
 
 # These checks read the aids that are off by default.
@@ -36,11 +38,14 @@ def extracted(state, nets):
     return total((net, (a.x, a.y), (b.x, b.y)) for net, a, b in state.flightlines() if net in nets)
 
 
-def carry(ed, uids, edits=None, rig=None):
+def moves_at(ed, uids, pose):
     units = schematic._instances(ed.top, ed.project)
-    moves = {uid: stock_candidate.InstanceMove(schematic.instance_name(units[uid]), units[uid].cell_index,
-                                             units[uid].prop_id, units[uid].cplx_trans, C()) for uid in uids}
-    return move_guides.Carried(ed, moves, edits or {}, rig)
+    return {uid: stock_candidate.InstanceMove(schematic.instance_name(units[uid]), units[uid].cell_index,
+                                              units[uid].prop_id, units[uid].cplx_trans, pose) for uid in uids}
+
+
+def carry(ed, uids, edits=None, rig=None):
+    return move_guides.Carried(ed, moves_at(ed, uids, C()), edits or {}, rig)
 
 
 def dropped(ed, uids, applied):
@@ -129,6 +134,95 @@ class MoveGuides(unittest.TestCase):
             joined += expected.get("Y") != extracted(dropped(ed, [uid], C(T(150000, 150000))), {"Y"}).get("Y")
         self.assertTrue(joined)
 
+    def test_one_update_per_pointer_event(self):
+        """The grab, active tool and background receive one event. A later event at the same point is new."""
+        self.fixture()
+        self.view.zoom_box(pya.DBox(20, -60, 180, 60))
+        self.addCleanup(setattr, dock.snap, "checked", dock.snap.checked)
+        dock.snap.checked = False
+        settle()
+        self.begin(["M2"], (82, 0))
+        move = stock_preview.hooks.move
+        for x in (130, 130, 131):
+            with patch.object(move, "begin_edits", wraps=move.begin_edits) as batches:
+                self.mouse(x, 0, click=False)
+                self.assertEqual(batches.call_count, 1)
+            self.assertTrue(self.shown())
+        self.view.cancel()
+        self.assertIsNone(stock_preview.hooks.move)
+
+    def test_single_device_snap_trial(self):
+        """Assess only the displayed placement. A click must still make its own decision."""
+        self.fixture()
+        self.view.zoom_box(pya.DBox(20, -60, 180, 60))
+        self.addCleanup(setattr, dock.snap, "checked", dock.snap.checked)
+        dock.snap.checked = True
+        settle()
+        self.begin(["M2"], (82, 0))
+        hooks, uid = stock_preview.hooks, schematic._uid("M2", 0)
+        with patch.object(stock_candidate, "assess", wraps=stock_candidate.assess) as trials:
+            self.mouse(130, .5, click=False)
+            self.assertEqual(trials.call_count, 1)
+            applied = trials.call_args.args[1][uid].applied
+            self.assertEqual(applied, C(T(48000, 0)))
+            self.assertNotEqual(hooks.move.placed[0][0], applied.disp)
+            self.assertTrue(self.shown() and hooks.guides)
+            self.mouse(130, 1, click=False)  # Same snapped position.
+            self.assertEqual(trials.call_count, 1)
+            self.assertEqual(hooks.move.instances[uid].applied, applied)
+            self.mouse(75, .5, click=False)
+            self.assertEqual(trials.call_count, 2)
+            self.assertEqual(hooks.faults[0].rule, "INVALID")
+            starts = self.witness.starts
+            self.mouse(75, .5)
+            final, = [call for call in trials.call_args_list if call.kwargs.get("final")]
+            self.assertEqual(final.args[1][uid].applied, C(T(-7000, 0)))
+            self.assertEqual(self.witness.starts, starts)
+            self.assertEqual(self.unit("M2").trans, T(80000, 0))
+        self.key(qt.Key_Escape)
+        self.begin(["M2"], (82, 0))
+        Base.accept(self, (130, .5))  # Commit, Undo and Redo.
+        self.assertEqual(self.unit("M2").trans, T(128000, 0))
+        self.assertGreater(self.witness.starts, starts)
+
+    def test_drop_checks_all_devices(self):
+        """The placement-only shortcut belongs to the trial, never to the click or the live state."""
+        self.fixture()
+        base = self.ed.base.process
+        moves = moves_at(self.ed, [schematic._uid("M2", 0)], C(T(48000, 0)))
+        with patch.object(type(base), "preview_move", autospec=True) as preview:
+            trial = stock_candidate.assess(self.ed, moves, {}, {}, None)
+            preview.assert_called_once()
+            self.assertIsNot(preview.call_args.args[0], base)
+            preview.reset_mock()
+            self.assertEqual(stock_candidate.assess(self.ed, moves, {}, {}, None, final=True), trial)
+            preview.assert_not_called()
+        self.assertEqual(self.unit("M2").trans, T(80000, 0))
+
+    def test_single_device_release(self):
+        """Ctrl releases a snapped device and releasing Ctrl restores it at the stationary pointer."""
+        self.fixture()
+        self.view.zoom_box(pya.DBox(20, -60, 180, 60))
+        self.addCleanup(setattr, dock.snap, "checked", dock.snap.checked)
+        dock.snap.checked = True
+        settle()
+        self.begin(["M2"], (82, 0))
+        hooks, uid = stock_preview.hooks, schematic._uid("M2", 0)
+        self.mouse(130, .5, click=False)
+        snapped = hooks.move.instances[uid].applied
+        self.assertEqual(snapped, C(T(48000, 0)))
+        try:
+            ctrl(self.canvas, True)
+            self.mouse(130, .5, click=False)
+            self.assertNotEqual(hooks.move.instances[uid].applied.disp.y, 0)
+            self.assertFalse(hooks.guides)
+        finally:
+            ctrl(self.canvas, False)
+        self.assertEqual(hooks.move.instances[uid].applied, snapped)
+        self.assertTrue(hooks.guides)
+        self.key(qt.Key_Escape)
+        self.assertEqual(self.unit("M2").trans, T(80000, 0))
+
     def test_move_turn_and_drop(self):
         self.fixture()
         self.view.zoom_box(pya.DBox(20, -60, 180, 60))
@@ -187,6 +281,123 @@ class MoveGuides(unittest.TestCase):
         self.assertEqual(extracted(self.ed.base, nets), expected)
         self.assertEqual(self.resting(), sorted(str(pya.Edge(a, b)) for _, a, b in self.ed.base.flightlines()))
 
+    def test_stationary_device_changed(self):
+        """Moving a neighbour leaves the schematic revision and the held pose unchanged."""
+        self.fixture()
+        uids, pose = [schematic._uid("M2", 0)], C(T(48000, 0))
+        # Keep the detached batch even if a native edit would cancel Move.
+        move = SimpleNamespace(final=(None, moves_at(self.ed, uids, pose), {}, {}), follows=lambda: False)
+        guides = move_guides.Guides(dock)
+        self.addCleanup(guides.clear)
+
+        def check():
+            guides.update(self.ed, move)
+            found = total((n, a, b) for n, a, b, _ in guides.lines)
+            expected = extracted(dropped(self.ed, uids, pose), guides.carried.nets)
+            self.assertEqual(found, expected)
+            return found
+
+        original = check()
+        revision = self.ed.revision
+        self.unit("M7").trans = T(66000, 18000)
+        self.ed.refresh()
+        self.assertEqual(self.ed.revision, revision)
+        self.assertNotEqual(check(), original)
+
+    def test_details_at_same_pose(self):
+        """A summary follows Details, even if the pointer has stayed on the same grid point."""
+        self.fixture()
+        self.view.zoom_box(pya.DBox(20, -60, 180, 60))
+        settle()
+        self.addCleanup(setattr, dock.details, "checked", dock.details.checked)
+        self.begin(["M2"], (82, 0))
+        dock.details.checked = False
+        with patch.object(move_guides, "crossings", wraps=move_guides.crossings) as count:
+            self.mouse(130, 0, click=False)
+            lines = self.shown()
+            self.assertTrue(lines)
+            self.assertFalse(self.flight.text)
+            count.assert_not_called()
+            dock.details.checked = True
+            self.mouse(130, 0, click=False)
+            self.assertIn("µm", self.flight.text)
+            self.assertEqual(self.shown(), lines)
+            self.mouse(130, 0, click=False)
+            count.assert_called_once()
+            dock.paint()
+            self.mouse(130, 0, click=False)
+            self.assertEqual(count.call_count, 2)  # The stationary lines were replaced.
+            dock.details.checked = False
+            self.mouse(130, 0, click=False)
+            self.assertFalse(self.flight.text)
+            self.assertEqual(self.shown(), lines)
+        self.key(qt.Key_Escape)
+
+    def test_details_without_motion(self):
+        """Assist changes the live numbers before the next motion, without another placement trial."""
+        self.fixture()
+        self.view.zoom_box(pya.DBox(20, -60, 180, 60))
+        for option in (dock.details, dock.snap, dock.lines_on):
+            self.addCleanup(setattr, option, "checked", option.checked)
+            option.checked = option is not dock.details
+        settle()
+        self.begin(["M2"], (82, 0))
+        hooks = stock_preview.hooks
+
+        def toggle():
+            dock.buttons["Details"].click()
+            settle()
+
+        with patch.object(move_guides, "crossings", wraps=move_guides.crossings) as count:
+            self.mouse(130, .5, click=False)
+            self.assertTrue(self.shown())
+            self.assertFalse(self.flight.text)
+            count.assert_not_called()
+            move, original = hooks.move, dock.status.text
+            markers, guides = list(self.flight.markers), list(hooks.guides)
+            for again in (False, True):
+                if again:
+                    self.mouse(130, .5, click=False)
+                    guides = list(hooks.guides)
+                with patch.object(stock_candidate, "assess") as trials, patch.object(move.devices, "place") as snaps, \
+                        patch.object(self.flight.carried, "links") as links:
+                    toggle()
+                    self.assertTrue(dock.details.checked)
+                    note = self.flight.text
+                    self.assertIn("µm", note)
+                    self.assertEqual(dock.bottom.message.full, original + " · " + note)
+                    self.assertEqual(self.flight.markers, markers)
+                    self.assertEqual(hooks.guides, guides)
+                    toggle()
+                    self.assertFalse(dock.details.checked)
+                    self.assertFalse(self.flight.text)
+                    self.assertNotIn(note, dock.bottom.message.full)
+                    self.assertEqual(dock.status.text, original)
+                    trials.assert_not_called()
+                    snaps.assert_not_called()
+                    links.assert_not_called()
+                count.assert_called_once()
+            self.mouse(75, .5, click=False)
+            self.assertEqual(hooks.faults[0].rule, "INVALID")
+            warning = dock.status.text
+            self.assertTrue(dock.status.styleSheet)
+            count.assert_called_once()  # The new pose was reached with Details off.
+            toggle()
+            self.assertIn("µm", self.flight.text)
+            self.assertEqual(dock.bottom.message.full, warning + " · " + self.flight.text)
+            self.assertTrue(dock.status.styleSheet)
+            toggle()
+            self.assertEqual(dock.status.text, warning)
+            # A message that took over the bottom line belongs to its own action.
+            dock.say("Rejected elsewhere", True, short="Rejected")
+            toggle()
+            self.assertEqual(dock.bottom.message.full, "Rejected elsewhere")
+            self.assertTrue(dock.status.styleSheet)
+            toggle()
+            self.assertEqual(dock.bottom.message.full, "Rejected")
+            self.assertTrue(dock.notice.styleSheet)
+        self.key(qt.Key_Escape)
+
     def test_cancel(self):
         self.fixture()
         self.view.zoom_box(pya.DBox(20, -60, 180, 60))
@@ -203,6 +414,73 @@ class MoveGuides(unittest.TestCase):
             self.gone(before)
         self.assertEqual(self.ed.base.flightlines(), original)
         self.assertFalse([i for i in self.ed.top.layout().each_cell() if i.name == "penguin-held"])
+
+    def test_repaint_while_moving(self):
+        """Only one set of lines, including after a redraw or a toggle without pointer motion."""
+        self.fixture()
+        self.view.zoom_box(pya.DBox(20, -60, 180, 60))
+        self.addCleanup(setattr, dock.lines_on, "checked", dock.lines_on.checked)
+        dock.lines_on.checked = True
+        settle()
+        dock.paint()
+        before = self.resting()
+        self.assertTrue(before)
+        self.begin(["M2"], (82, 0))
+        self.mouse(130, .5, click=False)
+        sheet = ratsnest._sheet(self.view)
+
+        def image():
+            return sorted((str(line.shape), line.level) for line in sheet.lines)
+
+        expected, note = image(), self.flight.text
+        self.assertTrue(expected and note)
+        with patch.object(stock_candidate, "assess") as trials:
+            for _ in range(2):
+                dock.paint()
+                settle()
+                self.assertEqual(image(), expected)
+                self.assertEqual(dock.bottom.message.full.count(note), 1)
+                dock.buttons["Flight lines"].click()
+                settle()
+                self.assertFalse(dock.flights or self.flight.markers or sheet.lines)
+                self.assertNotIn(note, dock.bottom.message.full)
+                dock.tick()
+                self.assertFalse(sheet.lines)
+                dock.buttons["Flight lines"].click()
+                settle()
+                self.assertEqual(image(), expected)
+                self.assertEqual(dock.bottom.message.full.count(note), 1)
+            trials.assert_not_called()
+        self.key(qt.Key_Escape)
+        self.gone(before)
+        dock.buttons["Flight lines"].click()
+        settle()
+        self.assertFalse(dock.flights or sheet.lines)
+        dock.buttons["Flight lines"].click()
+        settle()
+        self.gone(before)
+
+    def test_probed_lines(self):
+        """Keep both the projection of a selected net and its separate metal highlights."""
+        self.fixture()
+        self.addCleanup(setattr, dock.lines_on, "checked", dock.lines_on.checked)
+        dock.lines_on.checked = True
+        linked = probe_targets.LinkedNet(self.ed, "Y")
+        dock.paint("Y", linked=linked)
+        lines = [str(line.shape) for _, _, line in dock.flights]
+        marks = [m for m in dock.lines if not isinstance(m, ratsnest.Line)]
+        self.assertTrue(lines and marks)
+        dock.buttons["Flight lines"].click()
+        settle()
+        self.assertEqual(dock.lines, marks)
+        self.assertFalse(dock.flights)
+        self.assertFalse(any(m._destroyed() for m in marks))
+        with patch.object(linked, "flights", wraps=linked.flights) as project:
+            dock.buttons["Flight lines"].click()
+            settle()
+            project.assert_called_once_with("Y")
+        self.assertEqual([str(line.shape) for _, _, line in dock.flights], lines)
+        self.assertEqual([m for m in dock.lines if not isinstance(m, ratsnest.Line)], marks)
 
     def other_tab(self):
         own = window.current_view_index
@@ -229,6 +507,17 @@ class MoveGuides(unittest.TestCase):
         self.assertFalse(self.flight.markers)
         self.assertNotIn("µm · 交差", dock.status.text)
         self.assertNotIn("crossings", dock.status.text)
+        self.assertEqual(self.ed.base.report(), opened)
+        self.mouse(140, 6, click=False)
+        self.assertFalse(self.flight.markers)
+        moves = stock_preview.hooks.move.final[1]
+        pose = next(iter(moves.values())).applied
+        with patch.object(stock_candidate, "assess") as trials:
+            dock.buttons["Flight lines"].click()
+            settle()
+            trials.assert_not_called()
+        self.assertTrue(self.shown())
+        self.assertEqual(total(self.shown()), extracted(dropped(self.ed, moves, pose), self.flight.carried.nets))
         self.assertEqual(self.ed.base.report(), opened)
         self.key(qt.Key_Escape)
 

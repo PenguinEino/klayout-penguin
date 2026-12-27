@@ -3,6 +3,7 @@
 from pathlib import Path
 import random
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
@@ -205,6 +206,53 @@ class TestPhysical(unittest.TestCase):
         self.assertTrue(before.same_inputs(self.physical()))
         self.assertFalse(before.matches(self.top, [], identities=True))
 
+    def test_repeated_definitions_are_read_again(self):
+        leaf = self.layout.create_cell("LEAF")
+        block = self.layout.create_cell("BLOCK")
+        mask = leaf.shapes(self.layout.layer(*LAYERS["AN"]))
+        wire = leaf.shapes(self.layout.layer(*LAYERS["M1"]))
+        wire.insert(Box(0, 0, 8000, 2000))
+
+        def opening(x):
+            mask.clear()
+            poly = pya.Polygon(Box(0, 0, 8000, 8000))
+            poly.insert_hole(Box(x, 2000, x + 1000, 4000))
+            mask.insert(poly)
+
+        opening(2000)
+        inner = block.insert(pya.CellInstArray(leaf.cell_index(), pya.Trans()))
+        rows = self.top.insert(pya.CellInstArray(block.cell_index(), pya.Trans(),
+                                                pya.Vector(15000, 0), pya.Vector(0, 17000), 3, 2))
+        before = self.physical()
+        for _ in range(2):
+            self.assertTrue(before.matches(self.top, [], identities=True))
+        self.assertIsNotNone(before._matched_tree)
+        opening(3000)  # Same count, bounding box and area, even the routing is unchanged.
+        self.assertFalse(before.matches(self.top, [], identities=True))
+        opening(2000)
+        self.assertTrue(before.matches(self.top, []))
+        for transform in (pya.Trans(500, 0), pya.Trans(1, False, 8000, 0), pya.Trans(0, True, 0, 8000)):
+            inner.trans = transform
+            self.assertFalse(before.matches(self.top, []))
+        inner.trans = pya.Trans()
+        self.assertTrue(before.matches(self.top, []))
+        rows.a = pya.Vector(16000, 0)
+        self.assertFalse(before.matches(self.top, []))
+        rows.a = pya.Vector(15000, 0)
+        self.assertTrue(before.matches(self.top, []))
+        wire.clear()
+        wire.insert(Box(0, 0, 3000, 2000))
+        wire.insert(Box(3000, 0, 8000, 2000))
+        for _ in range(2):
+            self.assertTrue(before.matches(self.top, []))
+            self.assertFalse(before.matches(self.top, [], identities=True))
+        inner.cplx_trans = pya.ICplxTrans(1, 30, False, 0, 0)
+        rotated = self.physical()
+        self.assertTrue(rotated.matches(self.top, []))
+        self.assertIsNone(rotated._matched_tree)
+        inner.cplx_trans = pya.ICplxTrans(1, 35, False, 0, 0)
+        self.assertFalse(rotated.matches(self.top, []))
+
     def test_mask_hole_move_same_bounds_and_area(self):
         shapes = self.top.shapes(self.layout.layer(*LAYERS["AN"]))
 
@@ -221,6 +269,78 @@ class TestPhysical(unittest.TestCase):
         self.assertFalse(after.same_inputs(before))
         # Only devices of a linked schematic are protected.
         self.assertEqual(after.violations_since(before, drc=False), [])
+
+    def test_irregular_oasis_placements(self):
+        """The third placement moves one DBU. A regular array beside it must not hide the move."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+
+        def make(dx):
+            layout = pya.Layout(True)
+            top, leaf, row = (layout.create_cell(n) for n in ("TOP", "LEAF", "ROW"))
+            layer = layout.layer(*LAYERS["AN"])
+            leaf.shapes(layer).insert(Box(0, 0, 1000, 1000))
+            row.shapes(layer).insert(Box(0, 0, 1300, 1000))
+            for x, y in ((0, 0), (20000, 16000), (51000 + dx, 39000), (66000, 67000),
+                         (91000, 155000), (169000, 175000), (224000, 230000)):
+                top.insert(pya.CellInstArray(leaf.cell_index(), pya.Trans(x, y)))
+            top.insert(pya.CellInstArray(row.cell_index(), pya.Trans(0, 500000),
+                                         pya.Vector(16000, 0), pya.Vector(0, 53000), 4, 2))
+            options = pya.SaveLayoutOptions()
+            options.format, options.oasis_compression_level = "OASIS", 3
+            filename = str(Path(directory.name) / f"row-{dx}.oas")
+            layout.write(filename, options)
+            return filename
+
+        manager = pya.Manager()
+
+        def read(filename, editable, copy):
+            source = pya.Layout(editable)
+            source.read(filename)
+            if not copy:
+                return source, source.cell("TOP")
+            # Preserve the irregular array instead of expanding it on an editable read.
+            layout = pya.Layout(True, manager)
+            for i in range(source.cells()):
+                layout.create_cell(source.cell(i).name)
+            for i in range(source.cells()):
+                cell = layout.cell(i)
+                cell.shapes(layout.layer(*LAYERS["AN"])).insert(source.cell(i).shapes(source.layer(*LAYERS["AN"])))
+                for inst in source.cell(i).each_inst():
+                    cell.insert(inst.cell_inst)
+            return (source, layout), layout.cell("TOP")
+
+        same, moved = make(0), make(1)
+        for editable, copy in ((False, False), (False, True), (True, False)):
+            with self.subTest(editable=editable, copy=copy):
+                layouts = [read(path, editable, copy) for path in (same, same, moved)]
+                a, b, c = (cell for _, cell in layouts)
+                self.assertTrue(any(i.is_regular_array() for i in a.each_inst()))
+                irregular = any(not i.is_regular_array() and i.cell_inst.size() > 1 for i in a.each_inst())
+                self.assertEqual(irregular, not editable)
+                before = Physical(a, [])
+                self.assertEqual((before.layers["AN"] ^ Physical(c, []).layers["AN"]).bbox(),
+                                 Box(51000, 39000, 52001, 40000))
+                for ids in (False, True):
+                    self.assertTrue(before.matches(a, [], identities=ids))
+                    self.assertTrue(before.matches(b, [], identities=ids))
+                    self.assertFalse(before.matches(c, [], identities=ids))
+                    self.assertEqual(before._matched_tree is None, irregular)
+                if copy:
+                    def group(cell):
+                        return next(i for i in cell.each_inst() if i.cell.name == "LEAF")
+
+                    manager.transaction("Move one member of an irregular array")
+                    group(a).cell_inst = group(c).cell_inst
+                    manager.commit()
+                    for action, same_place in ((None, False), (manager.undo, True),
+                                               (manager.redo, False), (manager.undo, True)):
+                        if action:
+                            action()
+                        actual = Region(a.begin_shapes_rec(a.layout().layer(*LAYERS["AN"])))
+                        self.assertEqual((before.layers["AN"] ^ actual).area(), 0 if same_place else 2000)
+                        for ids in (False, True):
+                            self.assertEqual(before.matches(a, [], identities=ids), same_place)
 
     def test_guard_stock_edit_and_label_binding(self):
         self.add("M1", Box(0, 0, 2000, 2000), "A")

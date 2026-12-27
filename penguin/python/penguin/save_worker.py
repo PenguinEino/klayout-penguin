@@ -18,7 +18,7 @@ from penguin.tech import pya
 def run(request):
     layout = pya.Layout()
     layout.read(request["layout"])
-    job = verify.Job(layout.cell(request["project"]["cell"]), request["project"], request["folder"])
+    job = verify.Job(layout.cell(request["project"]["cell"]), request["project"], request["folder"], defer=True)
     try:
         if job.layout_hash != request["revision"]:
             raise ValueError("Snapshot changed when it was read back")
@@ -26,7 +26,8 @@ def run(request):
             # The decks have process groups of their own. Never leave them behind.
             if Path("stop").exists() or os.getppid() != request["editor"]:
                 raise ValueError("Stopped")
-            time.sleep(.05)
+            if not job.ready():
+                time.sleep(.01)
         return dict(report=report)
     finally:
         job.cancel()

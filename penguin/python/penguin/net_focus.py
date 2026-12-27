@@ -8,7 +8,7 @@ layout or undo record changes. Metal without exactly one known net has no name.
 """
 from itertools import islice
 
-from . import spotlight, wording
+from . import landmarks, overlap, spotlight, wording
 from .tech import pya
 
 DIM = 70  # Percent
@@ -158,18 +158,44 @@ class NetFocus(pya.QObject):
             self.shown = key
             self._paint(ed, layer)
             self._name()
+        self.panel.tracking.sync_visibility()
 
     def _layer(self, ed):
         it = ed.view.current_layer
         if it.at_end():
             return None
         source = it.current().source_layer, it.current().source_datatype
+        # A port label is its own drawing layer. Lighting its metal instead
+        # would hide the very text the user is editing.
+        if source in ed.base.tech.labels.values():
+            return source
         return next((k for k, spec in ed.base.tech.layers.items() if spec == source), None)
 
     def _enter(self, view):
         self.view = view
         view.on_viewport_changed += self._moved
         view.on_geometry_changed += self._stale
+        view.on_current_layer_changed += self._changed
+        view.on_layer_list_changed += self._layers
+        view.on_current_layer_list_changed += self._layers
+        view.on_cell_visibility_changed += self._hierarchy
+        if hasattr(view, "on_hier_levels_changed"):
+            view.on_hier_levels_changed += self._hierarchy
+
+    def _hierarchy(self, *_):
+        # This signal can run inside display state restoration or a history step.
+        self.panel.tracking.visibility_changed(self.view, hierarchy=True)
+
+    def _layers(self, *_):
+        # Visibility may change without either the active layer or the
+        # geometry changing. Never leave an outline over hidden metal.
+        if self.active and self.shown is not None:
+            self._stale()
+        self.panel.tracking.visibility_changed(self.view)
+
+    def _changed(self, *_):
+        if self.mode != "normal":
+            self.poll()  # Apply the new focus before another input reaches the view.
 
     def _watch(self):
         """The keys need the canvas, which can appear later than the view."""
@@ -183,6 +209,12 @@ class NetFocus(pya.QObject):
         if view is not None and not view._destroyed():
             view.on_viewport_changed -= self._moved
             view.on_geometry_changed -= self._stale
+            view.on_current_layer_changed -= self._changed
+            view.on_layer_list_changed -= self._layers
+            view.on_current_layer_list_changed -= self._layers
+            view.on_cell_visibility_changed -= self._hierarchy
+            if hasattr(view, "on_hier_levels_changed"):
+                view.on_hier_levels_changed -= self._hierarchy
             self._focus(view, [], 0)
         if self.canvas is not None and not self.canvas._destroyed():
             self.canvas.removeEventFilter(self)
@@ -200,10 +232,14 @@ class NetFocus(pya.QObject):
         if self.shown is not None:
             self.timer.start(120)
 
-    @staticmethod
-    def _focus(view, layers, percent):
+    def _focus(self, view, layers, percent):
         if hasattr(view, "set_layer_focus"):
+            hidden = view.layer_focus() == 100
             view.set_layer_focus(layers, percent)
+            if percent == 100 and overlap.picker is not None and view == overlap.picker.watched:
+                overlap.picker.forget()
+            if hidden or percent == 100:
+                self.panel.tracking.visibility_changed(view)
 
     def _lit(self, ed, layer):
         """Names of the lit layers, or None without a focus."""
@@ -216,7 +252,7 @@ class NetFocus(pya.QObject):
         if lit is None:
             self._focus(ed.view, [], 0)
         else:
-            infos = [pya.LayerInfo(*ed.base.tech.layers[k]) for k in sorted(lit) if k in ed.base.tech.layers]
+            infos = [pya.LayerInfo(*ed.base.tech.layers.get(k, k)) for k in sorted(lit)]
             self._focus(ed.view, infos, 100 if self.mode == "hide" else DIM)
         if not self.nets:
             return
@@ -239,16 +275,10 @@ class NetFocus(pya.QObject):
 
     @staticmethod
     def _visible(ed):
-        """Names of the layers that the layer panel shows."""
-        specs = {spec: k for k, spec in ed.base.tech.layers.items()}
-        result, it = set(), ed.view.begin_layers()
-        while not it.at_end():
-            node = it.current()
-            name = specs.get((node.source_layer, node.source_datatype))
-            if name and not node.has_children() and node.visible:
-                result.add(name)
-            it.next()
-        return result
+        """Names of the layers that the canvas shows."""
+        shown = overlap.visible_layers(ed.view, ed.view.active_cellview_index)
+        layout = ed.top.layout()
+        return {name for name, spec in ed.base.tech.layers.items() if layout.find_layer(*spec) in shown}
 
     def _name(self):
         """Names for the current part of the layout."""
@@ -257,7 +287,6 @@ class NetFocus(pya.QObject):
         if (self.shown is None or not self.active or not ed or ed.view != self.view
                 or ed.dirty or ed.base is not self.shown[0]):
             return
-        from . import landmarks
         visible = self._visible(ed)
         layers = [k for k in ed.base.tech.routing if k in visible]
         lit = self._lit(ed, self.shown[3])
@@ -300,8 +329,10 @@ class NetFocus(pya.QObject):
             elif not event.isAutoRepeat():
                 if shift:
                     self.panel.call(self.pick)
-                else:
-                    self.panel.call(self.cycle)
+                elif not self.panel.busy:
+                    # Hiding a layer can synchronously change the selection.
+                    # Let the normal callback complete a still-visible port.
+                    self.cycle()
             return True
         except Exception as exc:
             pya.Logger.warn(f"Highlight key unavailable · {exc}")
@@ -360,8 +391,9 @@ class NetFocus(pya.QObject):
             point = tracking.pointer.to_itype(ed.dbu)
             layer, routing = self._layer(ed), ed.base.tech.routing
             # The drawing layer first, then the top metal.
+            visible = self._visible(ed)
             for k in [layer] * (layer in routing) + [k for k in reversed(routing) if k != layer]:
-                if ed.base.has_conductor(k, point):
+                if k in visible and ed.base.has_conductor(k, point):
                     owners = ed.base.probe(k, point)
                     if len(owners) == 1:
                         return list(owners), ""

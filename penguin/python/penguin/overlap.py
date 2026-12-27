@@ -9,8 +9,8 @@ from typing import NamedTuple
 
 import pya
 
-from . import click_choice, editor, keys, schematic
-from .wording import pick
+from . import click_choice, editor, keys, landmarks, schematic
+from .wording import pick, reason
 
 SLACK = 3  # Logical pixels. KLayout itself starts a drag after five.
 LIMIT = 60  # A longer menu does not fit on the screen.
@@ -49,8 +49,10 @@ def _on(view, name):
 
 
 def visible_layers(view, index):
+    if hasattr(view, "visible_layer_indices"):
+        return set(view.visible_layer_indices(index))
     return {node.layer_index() for node in view.each_layer()
-            if not node.has_children() and node.visible and node.valid
+            if not node.has_children() and landmarks.visible(view, node) and node.valid
             and node.cellview() == index and node.layer_index() >= 0}
 
 
@@ -254,13 +256,14 @@ class Picker(pya.QObject):
         self.menu = self.view = None
         self.rows, self.marks, self.hint = [], [], []
         self.canvas = self.press = self.watched = None
+        self.generation = 0
         self.add = False
         self.timer = pya.QTimer(panel.widget)
         self.timer.singleShot = True
         self.timer.timeout += self._clicked
         self.action = pya.Action()
         self.action.title = pick("重なった候補から選ぶ", "Select From Overlapping")
-        self.action.on_triggered = lambda *_: self.panel.call(self.key)
+        self.action.on_triggered = self._trigger
         keys.insert("edit_menu.selection_menu.end", "penguin_overlap", self.action, "W")
         panel.window.on_current_view_changed += self._switched
         panel.timer.timeout += self.watch
@@ -277,18 +280,55 @@ class Picker(pya.QObject):
             self.canvas, self.watched = canvas, view
             canvas.installEventFilter(self)
             view.on_transient_selection_changed += self._hover
+            # A selection observer can hide an object between the native
+            # release and _clicked. Discard the saved selection even when
+            # the overlap menu has not opened yet.
+            for event in self._changes(view):
+                event += self.forget
 
-    def _switched(self, *_):
+    @staticmethod
+    def _changes(view):
+        return (view.on_geometry_changed, view.on_cellview_changed, view.on_active_cellview_changed,
+                view.on_cell_visibility_changed, view.on_layer_list_changed, view.on_current_layer_list_changed)
+
+    def forget(self, *_):
+        """A click in progress or a menu must never restore an object we just hid."""
+        self.generation += 1
         self.timer.stop()
         self._unmark(self.hint)
-        self.press = self.watched = None
+        self.press = None
         self.close()
+
+    def _switched(self, *_):
+        self.forget()
+        view, self.watched = self.watched, None
+        if view is not None and not view._destroyed():
+            view.on_transient_selection_changed -= self._hover
+            for event in self._changes(view):
+                event -= self.forget
+        if self.canvas is not None and not self.canvas._destroyed():
+            self.canvas.removeEventFilter(self)
+        self.canvas = None
 
     def _ready(self, view):
         return (view is not None and not view._destroyed() and view.active_cellview().is_valid()
                 and view.mode_name() == "select" and not view.is_transacting())
 
+    def _current(self, view, generation):
+        return (self.generation == generation and self._ready(view)
+                and view == self.watched == self.panel.window.current_view())
+
+    def _trigger(self, *_):
+        # Like a click, W can select a port directly. Leave the panel free
+        # to complete the selection of its pad and label synchronously.
+        if not self.panel.busy:
+            try:
+                self.key()
+            except Exception as exc:
+                self.panel.say(reason(exc), True)
+
     def key(self):
+        self.watch()  # W may precede the first timer tick in this view.
         view = self.panel.window.current_view()
         if not self._ready(view):
             raise ValueError(pick("Select ツールに切り替えてから、W を押してください", "Switch to Select, then press W"))
@@ -300,8 +340,7 @@ class Picker(pya.QObject):
         if len(rows) > 1:
             self.open(view, point, rows)
         elif rows:
-            self.view, self.add = view, False
-            self.accept(rows[0])
+            self.accept(rows[0], view, point)
         else:
             self.panel.say(pick("ここに選べる図形はありません", "Nothing to select here"))
 
@@ -320,17 +359,19 @@ class Picker(pya.QObject):
         except (RuntimeError, ValueError):
             return
         before = [p for p in before if p.is_valid(view)]
+        generation = self.generation
         if len(rows) == 1:
             if not add and len(taken) == 1 and describe(taken[0]) == rows[0].key:
                 return
-            self.view, self.add = view, add
             if add:
                 view.object_selection = before
-            self.accept(rows[0])
+            if self._current(view, generation):
+                self.accept(rows[0], view, point, add)
         elif rows:
             view.object_selection = before  # Esc leaves it like this.
             self.panel.selection_changed()
-            self.panel.call(self.open, view, point, rows, add)
+            if self._current(view, generation):
+                self.panel.call(self.open, view, point, rows, add)
 
     def _hover(self, *_):
         """Highlight what a click would take, not what KLayout would."""
@@ -345,17 +386,22 @@ class Picker(pya.QObject):
             return
         shown = [describe(p) for p in view.each_object_selected_transient()]
         if len(rows) == 1 and shown != [rows[0].key]:
+            generation = self.generation
             view.clear_transient_selection()
-            self.hinted = rows[0]
-            self._mark(rows[0], self.hint, 1)
+            if self._current(view, generation):
+                self.hinted = rows[0]
+                self._mark(rows[0], self.hint, 1)
 
     def open(self, view, point, rows, add=False):
+        generation = self.generation
         self.close()
+        if not self._current(view, generation):
+            return
         view.clear_transient_selection()
-        self.view, self.rows, self.add = view, rows, add
+        if not self._current(view, generation):
+            return
+        self.view, self.point, self.rows, self.add = view, point, rows, add
         self.adding = add  # Shift was held for the click already.
-        cv = view.active_cellview()
-        self.cell = cv.index(), cv.cell_index
         self.menu = menu = pya.QMenu(self.panel.window)
         menu.objectName = "penguin_overlap_menu"
         menu.installEventFilter(self)
@@ -372,8 +418,6 @@ class Picker(pya.QObject):
             self.actions.append(rest)
         menu.addActions(self.actions)
         menu.aboutToHide += self._hidden
-        for event in (view.on_geometry_changed, view.on_cellview_changed, view.on_layer_list_changed):
-            event += self.close
         self.panel.say(pick(f"候補 {len(rows)} 個 · クリックで選択 · Shift で追加 · Esc で閉じる",
                             f"{len(rows)} objects · Click selects · Shift adds · Esc closes"))
         spot = view.viewport_trans() * point
@@ -385,9 +429,9 @@ class Picker(pya.QObject):
     # While open
 
     def show(self, row):
-        self._unmark()
-        if self.view is None or self.view._destroyed():
+        if self.view is None or self.view._destroyed() or not any(r is row for r in self.rows):
             return
+        self._unmark()
         self._mark(row, self.marks, 3)
 
     def _mark(self, row, marks, width):
@@ -411,27 +455,38 @@ class Picker(pya.QObject):
         """Forget the objects as soon as anything they refer to can have changed."""
         self._unmark()
         self.rows = []
-        view, self.view = self.view, None
+        self.view = None
         menu, self.menu = self.menu, None
-        if view is not None and menu is not None and not view._destroyed():
-            for event in (view.on_geometry_changed, view.on_cellview_changed, view.on_layer_list_changed):
-                event -= self.close
         if menu is not None and not menu._destroyed():
             menu.hide()
             menu.deleteLater()
 
-    def accept(self, row):
-        view, add = self.view, self.add
-        self.close()
-        if (view is None or view._destroyed() or view != self.panel.window.current_view()
-                or view.is_transacting() or not row.path.is_valid(view) or describe(row.path) != row.key):
+    def accept(self, row, view=None, point=None, add=False):
+        def changed():
             self.panel.say(pick("レイアウトが変わりました。もう一度選んでください", "The layout changed. Select again"), True)
-            return
+
+        if view is None:
+            # A queued action must belong to this menu, even if the same
+            # point has already opened another one.
+            if not any(r is row for r in self.rows):
+                return changed()
+            view, point, add = self.view, self.point, self.add
+        generation = self.generation
+        self.close()
+        if not self._current(view, generation) or not row.path.is_valid(view) or describe(row.path) != row.key:
+            return changed()
+        if not add:
+            view.clear_selection()  # Rulers and images too, like a click.
+            # Clearing a selection calls observers synchronously. They can
+            # switch views, change layers, edit geometry or make a new pick.
+            if not self._current(view, generation) or view.has_selection():
+                return changed()
+        if not any(p == row.path and describe(p) == row.key for p, _ in find(view, point)):
+            return changed()
         if add:
             kept = [p for p in view.object_selection if p.is_valid(view) and describe(p) != row.key]
             view.object_selection = [*kept, row.path]
         else:
-            view.clear_selection()  # Rulers and images too, like a click.
             view.object_selection = [row.path]
         self.panel.say(row.text)
         # The Python setter does not emit the native signal.

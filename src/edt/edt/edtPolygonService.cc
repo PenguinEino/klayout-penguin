@@ -242,7 +242,7 @@ PolygonService::constrain_last_point ()
   db::DPoint target = m_points.back ();
   if (m_points.size () == 2) {
     db::Box extent (trans () * m_points.front (), trans () * target);
-    m_points.back () = constrain_shape ("polygon-edge", target, extent);
+    m_points.back () = constrain_shape ("polygon-edge", target, extent, &m_last);
     return m_points.back () != target;
   }
   const char *tool = "polygon";
@@ -281,7 +281,7 @@ PolygonService::constrain_last_point ()
       }
     }
   }
-  db::DPoint adjusted = constrain_shape (tool, target, polygon);
+  db::DPoint adjusted = constrain_shape (tool, target, polygon, &m_last);
   if (adjusted == target) {
     return false;
   }

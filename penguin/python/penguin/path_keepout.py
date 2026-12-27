@@ -11,7 +11,8 @@ The area leaves room for a bend in any direction. A part at 45° needs less of i
 The area is computed once per net, layer, width and window. It only proposes
 points: the preview, the click and the commit check them on their own.
 """
-from functools import cached_property
+from contextlib import nullcontext
+from functools import cached_property, lru_cache
 from math import ceil, floor, hypot, inf
 
 from . import (centerline, convex_sum, gap_snap, landmarks, native_snap, own_wire, path_walk, round_corner, router,
@@ -22,11 +23,83 @@ LIMIT = 4000  # Conductors in one window.
 MARGIN = 0.25  # Of the window on every side, so that a short pan needs no new area.
 TRIALS = 5
 AHEAD = 2  # Pieces of metal at the pointer for which the area is computed before the wire touches them.
+UNSPLIT = 100  # min_bin in dbBoxTree.h. Up to this size a layer keeps the merge's scanline order.
+OUTLINES = 128  # Larger sets of islands are faster as a single Region operation.
 
 
 def _strict(region):
     """Without the border, where a wire may be."""
     return region.sized(-1)
+
+
+def _inside(polygon):
+    return _strict(pya.Region(polygon)).decompose_convex_to_region()
+
+
+def _remerge(raw, previous, merged, *, subset=False):
+    """Keep whole islands away from the change. None asks the caller to try another merge.
+
+    With subset, accept only an exact match or the removal of whole islands outside the new bounds.
+    """
+    # Compare the actual grown pieces, before the merge. A wire can remove
+    # just one of several pieces of metal buried inside the same island.
+    pieces, old = raw.dup(), previous.dup()
+    pieces.merged_semantics = old.merged_semantics = False
+    changed = pieces.not_members_of(old)
+    if subset and not changed.is_empty():
+        return None
+    changed += old.not_members_of(pieces)
+    if changed.is_empty():
+        return merged.dup()
+    window = changed.bbox()
+    islands = [(p, p.bbox()) for p in merged.each()]
+    # Removed pieces on opposite sides can span the whole drawing.
+    # Every piece crossing the new bounds must be in changed. If none
+    # crosses, the exterior pieces form separate islands, even when
+    # the box of one such island surrounds all the others.
+    bounds = raw.bbox()
+    if not bounds.empty() and not window.inside(bounds):
+        local = pya.Box()
+        for poly in changed.each():
+            box = poly.bbox()
+            if box.touches(bounds):
+                local += box
+        if local.empty() and len(islands) <= UNSPLIT:
+            # A larger layer could reorder the remaining islands when
+            # partitioned again. Tied edges must give the same Stop mark.
+            return merged.not_members_of(pya.Region([p for p, _ in islands if not p.touches(bounds)]))
+        if local.inside(bounds):
+            window = local
+            islands = [(p, box) for p, box in islands if p.touches(bounds)]
+    if subset:
+        return None
+    # Never split an old outline, even at a point contact. A change in
+    # its hole need not pull the whole outline into the new merge.
+    # If a chain of touching boxes takes too long, merge from scratch.
+    for _ in range(5):
+        larger = window.dup()
+        for polygon, box in islands:
+            if box.touches(larger) and polygon.touches(larger):
+                larger += box
+        if larger == window:
+            break
+        window = larger
+    else:
+        return None
+    kept = [p for p, box in islands if not box.touches(window) or not p.touches(window)]
+    if not kept:
+        return None
+    for poly in raw.each():
+        box = poly.bbox()
+        if box.touches(window):
+            if not box.inside(window):
+                return None
+            kept.append(poly)
+    return pya.Region(kept).merged()
+
+
+def _touches(metal, box):
+    return any(s.polygon.touches(box) for s in metal.each_touching(box))
 
 
 def _foot(edge, p):
@@ -40,15 +113,52 @@ def _foot(edge, p):
 class Zone:
     """Places on the grid outside of a region."""
 
-    def __init__(self, region, grid):
+    _islands = None
+
+    def __init__(self, region, grid, inside=None, *, on_demand=False):
         self.region, self.grid = region, grid
         self.turns = {}  # The corners of metal around some points, see round_corner.
-        self.pieces, self.borders = pya.Shapes(), pya.Shapes()
-        self.pieces.insert(_strict(region).decompose_convex_to_region())
+        self._pieces, self.borders = pya.Shapes(), pya.Shapes()
+        # Eroding a merged region works on each whole polygon independently.
+        # A different net can change the area locally while leaving most of
+        # these outlines, including their holes, exactly as they were.
+        if (inside and region.is_merged() and 1 < region.count() <= OUTLINES
+                and any(p.num_points() > 2 * convex_sum.SECTORS for p in region.each())):
+            if on_demand:
+                islands = pya.Shapes()
+                islands.insert(region)
+                self._islands = islands, inside, set()
+            else:
+                for polygon in region.each():
+                    self._pieces.insert(inside(polygon))
+        else:
+            self._pieces.insert(_strict(region).decompose_convex_to_region())
         self.borders.insert(region.edges())
 
+    def _interior(self, box=None):
+        # Erosion stays inside the original bounds. For every island that can
+        # reach the query, keep the whole outline with its distant corners and holes.
+        if self._islands is not None:
+            islands, inside, done = self._islands
+            nearby = islands.each() if box is None else islands.each_touching(box)
+            for shape in nearby:
+                if shape not in done:
+                    self._pieces.insert(inside(shape.polygon))
+                    done.add(shape)
+            if len(done) == islands.size():
+                self._islands = None
+        return self._pieces
+
+    @property
+    def pieces(self):
+        """All pieces, including those not yet reached by a query."""
+        return self._interior()
+
+    def _touching(self, box):
+        return self._interior(box).each_touching(box)
+
     def hits(self, p):
-        return any(s.polygon.inside(p) for s in self.pieces.each_touching(pya.Box(p, p)))
+        return any(s.polygon.inside(p) for s in self._touching(pya.Box(p, p)))
 
     def entry(self, a, b):
         """The distance from a at which the segment to b enters, or None.
@@ -56,7 +166,7 @@ class Zone:
         From a point inside, it is the first entry after the segment has left.
         """
         box = pya.Box(a, b)
-        near = pya.Region([s.polygon for s in self.pieces.each_touching(box)])
+        near = pya.Region([s.polygon for s in self._touching(box)])
         if near.is_empty():
             return None
         inside = pya.Edges(pya.Edge(a, b)) & near
@@ -70,7 +180,7 @@ class Zone:
     def ahead(self, a, b, move):
         """The part of a move, along one axis, of the clear segment a-b that is still in front of the area, or None."""
         swept = pya.Box(a, b) + pya.Box(a + move, b + move)
-        near = pya.Region([s.polygon for s in self.pieces.each_touching(swept)])
+        near = pya.Region([s.polygon for s in self._touching(swept)])
         if swept.width() and swept.height():
             boxes = [p.bbox() for p in (near & pya.Region(swept)).each()]
         else:
@@ -91,7 +201,7 @@ class Zone:
         side = pya.Vector(way.y * h, -way.x * h) * .5
         b = a + way * reach
         strip = pya.Polygon([a + side, a - side, b - side, b + side])
-        near = [p for s in self.pieces.each_touching(strip.bbox()) if (p := s.polygon).touches(strip)]
+        near = [p for s in self._touching(strip.bbox()) if (p := s.polygon).touches(strip)]
         if not near:
             return None
         near = pya.Region(near) & pya.Region(strip)
@@ -156,8 +266,10 @@ def _shadow(box, fixed, window):
 class Area(Zone):
     """The places the center of a wire cannot take."""
 
-    def __init__(self, work, layer, net, pen, wide, window, mine=None, crossings=(), wire=0, fixed=None):
+    def __init__(self, work, layer, net, pen, wide, window, mine=None, crossings=(), wire=0, fixed=None, *,
+                 inside=None, growth=None, barred=None):
         self.work, self.layer, self.net, self.window = work, layer, net, window
+        self._inside, self._growth = inside, growth
         self.mine = mine  # The clusters of plain metal that the drawing is part of. None for all of them.
         self.pen = pen  # What the end of the wire covers around its point.
         space = {flag: work.clearance(layer, flag) for flag in (False, True)}
@@ -197,34 +309,44 @@ class Area(Zone):
             masks += parts[-1][0]
         for zone in work.process.mask_keepouts(layer, window, 0, work._index[layer]):
             blocked += zone
-        self.late = False  # Is there anything that is different for ``fixed``, see _barred?
-        self.bars = self._barred(wire, window, fixed, parts) if wire else []
+        if wire and barred is None:
+            barred = self._barred(wire, fixed)
+        self.bars, self.late, closed = barred or ([], False, ())
+        parts.extend(closed)
         self.reverse, self._around = reverse, None
         self._parts, self._blocked, self._passable = parts, blocked, passable
         self._metal, self._closed, self._lit = metal[False] + metal[True], None, None
         self._others = pya.Shapes()
         self._others.insert(self._metal)
         self._bright = self._metal + masks + pya.Region([p for _, polygons, _ in self.bars for p in polygons])
-        super().__init__(self._grown(reverse), work.grid)
+        # Steer supplies growth for layers with crossings. While a wire is
+        # loose it keeps using the same area. Once it reaches a net, most of
+        # that net's alternative area may never be queried.
+        self._on_demand = growth is not None and net != path_walk.LOOSE
+        super().__init__(self._grown(reverse), work.grid, inside, on_demand=self._on_demand)
 
-    def _barred(self, wire, window, fixed, parts):
-        """What no wire of this width can cover: [(mask, polygons, distance)]. ``parts`` gets what it closes.
+    def _barred(self, wire, fixed):
+        """What no wire of this width can cover: the masks, whether ``fixed`` matters and the areas they close.
 
         A wire beside a mask counts as one that covers too little, as long as the enclosure reaches past its other side.
         ``fixed`` is the box of a wire up to its last click. With it, everything counts that a wire of any width has to
         cover. And the deck looks at all edges of a resistor or capacitor as soon as its box and that of the wire come
         close, so the wire cannot lead around a corner of it either.
         """
-        bars, raw = [], self.work._raw
+        bars, late, parts = [], False, []
+        raw, window = self.work._raw, self.window
         for cover in self.work.process.covers(self.layer):
             shapes, space = {}, max(cover.space, (cover.by or 0) - wire)
-            for s in raw[cover.mask].each_touching(window.enlarged(space + self.pen.width())):
-                poly = s.polygon
+            search = window.enlarged(space + self.pen.width())
+            for poly in ([s.polygon for s in raw[cover.mask].each_touching(search)] if cover.mask in raw
+                         else self.work.process.snap_mask(cover.mask).each_merged()):
                 box = poly.bbox()
+                if not box.touches(search):
+                    continue
                 if any(t.polygon.touches(poly) for k in cover.known for t in raw[k].each_touching(box)):
                     continue
                 if cover.by is not None and wire >= min(box.width(), box.height()) + 2 * cover.by:
-                    self.late = True
+                    late = True
                     if fixed is None:
                         continue
                 # Metal that already has the exact distance, such as a guard ring, can go on there. Other metal ends
@@ -234,13 +356,13 @@ class Area(Zone):
                     for t in raw[self.layer].each_touching(box.enlarged(cover.space)))
                 closed = None
                 if not kept and cover.space:
-                    self.late, closed = True, fixed and _shadow(box, fixed, window)
+                    late, closed = True, fixed and _shadow(box, fixed, window)
                 gap = space + (0 if kept or space > cover.space else self.work.grid // 2)
                 shapes.setdefault(gap, []).append((poly, closed or poly))
             for gap, found in shapes.items():
                 bars.append((cover.mask, [poly for poly, _ in found], gap))
                 parts.append((pya.Region([closed for _, closed in found]), gap))
-        return bars
+        return (bars, late, parts) if bars or late else None
 
     def owns(self, layer, point):
         """Is the metal at this point part of the drawing?
@@ -267,7 +389,36 @@ class Area(Zone):
             result += convex_sum.grown(region, space, pen)
         if not self._blocked.is_empty():
             result += convex_sum.grown(self._blocked, 0, pen) if any(pen) else self._blocked
-        return result.merged()
+        if self._growth is None or not OUTLINES <= result.count() <= LIMIT:
+            return result.merged()
+        key = self.layer, pen, tuple(gap for _, gap in self._parts)
+        if key in self._growth:
+            original, added = self._growth[key]
+            # Keep one addition alongside the original. Counts and bounds
+            # only choose what to compare and retain, never prove a match.
+            count, initial = result.count(), original[0].count()
+            remember = count > initial
+            partial = None
+            if added and initial <= count <= added[0].count():
+                # Dropping only pieces outside the new bounds shrinks the
+                # box. Keep the interior in that case. With fewer pieces
+                # in the same box, save the larger set for a return to it.
+                if count < added[0].count() and result.bbox() == added[0].bbox():
+                    remember = False
+                else:
+                    partial = _remerge(result, *added, subset=True)
+            if partial is None:
+                partial = _remerge(result, *original)
+            if partial is not None:
+                if remember:
+                    self._growth[key] = original, (result, partial)
+                return partial
+        merged = result.merged()
+        self._growth[key] = (result, merged), None
+        # With and without the pen, on either side of a crossing.
+        if len(self._growth) > 4:
+            del self._growth[next(iter(self._growth))]
+        return merged
 
     # For the display. It never decides where something stops.
 
@@ -292,7 +443,7 @@ class Area(Zone):
     @cached_property
     def front(self):
         """What the flush end of a wire cannot enter. Unlike beside the wire and at a bend, nothing is ahead of its point."""
-        return Zone(self.closed, self.grid)
+        return Zone(self.closed, self.grid, self._inside, on_demand=self._growth is not None)
 
     @cached_property
     def sides(self):
@@ -304,14 +455,19 @@ class Area(Zone):
             found.append((shapes, space))
         return found
 
-    def steps(self):
+    def steps(self, view):
         """What a motion asks for besides the area itself, as far as it is still missing."""
         if "_both" not in self.__dict__ and next(self.own.each(), None):
             yield lambda: self._both
         if self._closed is None:
             yield lambda: self.closed
         if "front" not in self.__dict__:
-            yield lambda: self.front
+            # A loose wire may set off in any direction. Prepare its visible
+            # islands here, leaving the margin for a later pan.
+            if self.net == path_walk.LOOSE:
+                yield lambda: self.front._interior(view)
+            else:
+                yield lambda: self.front
         if self._lit is None:
             yield self.lit
 
@@ -332,14 +488,16 @@ class Around(Zone):
     def __init__(self, area):
         self.area, self.space = area, area.work.clearance(area.layer, False)
         self.reverse, self.bars = area.reverse, area.bars
-        super().__init__((area.region + self._gap(area.reverse)).merged(), area.grid)
+        super().__init__((area.region + self._gap(area.reverse)).merged(), area.grid, area._inside,
+                         on_demand=area._on_demand)
 
     def _gap(self, pen):
         return convex_sum.grown(pya.Region([s.polygon for s in self.area.own.each()]), self.space, pen)
 
     @cached_property
     def front(self):
-        return Zone((self.area.closed + self._gap((0, 0, 0, 0))).merged(), self.grid)
+        return Zone((self.area.closed + self._gap((0, 0, 0, 0))).merged(), self.grid, self.area._inside,
+                    on_demand=self.area._growth is not None)
 
     @cached_property
     def sides(self):
@@ -351,7 +509,7 @@ class Past(Zone):
 
     def __init__(self, area, wire):
         self.area, self.wire, self.grid, self.turns = area, wire, area.grid, {}
-        self.pieces, self.borders, self._near = pya.Shapes(), pya.Shapes(), None
+        self._pieces, self.borders, self._near = pya.Shapes(), pya.Shapes(), None
         self._add(area, wire.closed(area.space, area.reverse))
 
     def __getattr__(self, name):
@@ -446,11 +604,17 @@ class Steer(path_walk.Walk):
     def __init__(self, hooks):
         super().__init__(hooks)
         self.areas = {}
+        # Keep only geometry between extractions. _inside keys on the
+        # whole polygon, _remerge compares all newly grown pieces.
+        # Areas, ownership and masks are rebuilt for the new work.
+        self._inside = lru_cache(maxsize=4 * OUTLINES)(_inside)
+        self._growth = {}
         self.area = None
         self.sought = None  # The wire to the pointer itself, as KLayout has asked for it last.
         self.beside = None  # The area together with the masks that the wire only crosses as a whole, if it stops at one.
         self.past = {}  # (area, fixed part of the wire) -> the area together with that part.
         self.before = []  # (layer, metal) of the wire up to its last via, see landed.
+        self.begun = None  # Where a via has just begun a new wire. Its first point comes next.
         self.half = 0  # Of the wire at 45°, see round_corner. None is possible without it.
         self.touched = {}  # Fixed points -> the way in which the wire ran straight from the last of them into a border.
         self.bent = None  # What _bends remembers of the wire on display.
@@ -555,14 +719,27 @@ class Steer(path_walk.Walk):
         shift = grid // 2 if width % (2 * grid) else 0
         pen = pya.Box(shift - reach, shift - reach, reach + shift, reach + shift)
         wide = work.is_wide(layer, width)
-        key = work.tied, layer, net, mine, str(pen), wide, crossings, wire, str(fixed)
+        scope = work.tied, layer, net, mine, str(pen), wide, crossings
+        key = scope, wire, None if fixed is None else str(fixed)
         if self.areas.get("work") is not work.whole:
             self.areas = {"work": work.whole}
         area = self.areas.pop(key, None)
         # Zoomed in much further, the old area is still right.
         if area is None or not view.inside(area.window):
             window = view.enlarged(round(view.width() * MARGIN), round(view.height() * MARGIN))
-            area = Area(work, layer, net, pen, wide, window, mine, crossings, wire, fixed)
+            # The first point had the same pen, but no width-dependent masks.
+            # Check those masks even if the loose wire can use its area.
+            first = None
+            if wire and net == path_walk.LOOSE and mine == frozenset() and not crossings and fixed is None:
+                first = self.areas.get((scope, 0, None))
+            same = first is not None and first.work is work and first.window == window
+            barred = first._barred(wire, fixed) if same else None
+            if same and barred is None:
+                area = first
+            else:
+                growth = self._growth if work.process.crossings(layer) else None
+                area = Area(work, layer, net, pen, wide, window, mine, crossings, wire, fixed,
+                            inside=self._inside, growth=growth, barred=barred)
         self.areas[key] = area  # The one used last comes last.
         if len(self.areas) > 9:
             del self.areas[next(k for k in self.areas if k != "work")]
@@ -578,7 +755,10 @@ class Steer(path_walk.Walk):
         """The area together with everything that this wire can only cross as a whole, see Area._barred."""
         fixed = None
         if area.late:
-            box = pya.Polygon([*points[:-1], points[0]]).bbox() if len(points) > 2 else pya.Box(points[0], points[0])
+            # The fixed points can all be on a line. Closing them as a polygon loses that line.
+            box = pya.Box()
+            for point in points[:-1]:
+                box += point
             fixed = box.enlarged(width // 2)
         crossings = tuple(self.hooks.work.process.crossings(area.layer))
         return self._place(*wire, crossings, wire=width if area.late or area.bars else 0, fixed=fixed)
@@ -621,7 +801,10 @@ class Steer(path_walk.Walk):
         if len(points) > 1:
             self.pushed.discard(key)
         else:  # The first point begins a new wire.
-            self.pushed, self.before, self.touched, self.bent = set(), [], {}, None
+            self.pushed, self.touched, self.bent, self.result = set(), {}, None, None
+            if self.begun is None or points[0] != self.begun:
+                self.before = []
+        self.begun = None
         chosen = tracking.released or tracking.reference or tracking.cycled_point is not None
         if not hooks.pending or not self.owns(path) or chosen or len(points) < 2:
             return
@@ -644,7 +827,7 @@ class Steer(path_walk.Walk):
         points, layer = list(path.each_point()), self.hooks.layer
         if all(p == points[0] for p in points) and not any(
                 k == layer and polygon.inside(points[0]) for k, region in self.before for polygon in region.each()):
-            self.before = []  # A new wire begins with this via.
+            self.before, self.begun = [], points[0]  # A new wire begins with this via.
         self.before += metal.items()
 
     def slant(self, shape):
@@ -697,9 +880,11 @@ class Steer(path_walk.Walk):
                         and not any(self._stops(f, net) for f in result.faults)):
                     return result
             self.bent = None
-        return self._crossing(path, points, area, wire, mode, odd, bent)
+        crossings = work.process.crossings(layer)
+        with work.alternatives(layer) if crossings else nullcontext():
+            return self._crossing(path, points, area, wire, mode, odd, bent, crossings)
 
-    def _crossing(self, path, points, area, wire, mode, odd, bent):
+    def _crossing(self, path, points, area, wire, mode, odd, bent, crossings):
         """The wire from its last corner to the pointer, which waits in front of what it can only cross as a whole.
 
         Poly across a diffusion is a gate, so a diffusion is no part of the area. But next to it, and before the gate is
@@ -707,14 +892,23 @@ class Steer(path_walk.Walk):
         holds for a cut that the wire is wide enough to cover, and for what needs more room, see Area._barred.
         """
         *_, target = points
-        touched, net, shown = dict(self.touched), wire[5], self.area
+        touched, net, shown, tracking = dict(self.touched), wire[5], self.area, self.panel.tracking
         enter = snap_pick.ENTER * snap_pick.pixel(self.hooks.ed)
-        crossings = self.hooks.work.process.crossings(area.layer)
 
         def solve(zone):
             self.hooks._clear_guides()
             self.marks, self.touched, self.bent = [], dict(touched), None
             return self._to(path, points, zone, net, mode, odd, bent)
+
+        def state():
+            return self.marks, self.touched, self.bent, tracking.selected, tracking.lines
+
+        def again(kept):
+            """What a solve before the last one has marked and remembered."""
+            self.hooks._clear_guides()
+            self.marks, self.touched, self.bent, tracking.selected, tracking.lines = kept
+            for choice, line in self.marks:
+                self._paint(choice, line)
 
         def everything():
             zone = self._beside(wire, path.width, points, area)
@@ -730,7 +924,7 @@ class Steer(path_walk.Walk):
             legal = found and not any(self._stops(f, net) for f in found.faults)
             return _end(found).distance(target) if legal else inf
 
-        beside, first, closed = None, None, crossings and area.hits(target)
+        beside, first, before, closed = None, None, None, crossings and area.hits(target)
         if closed:
             beside = everything()
             limit = border(beside)
@@ -740,6 +934,7 @@ class Steer(path_walk.Walk):
                 if far(first) <= limit + enter:
                     self.beside = beside
                     return first
+                before = state()
         found = solve(area)
         if (self._reaches(found, target, net)
                 or not (crossings and not closed or (crossings or area.late) and self._short(found, target, area))):
@@ -747,12 +942,18 @@ class Steer(path_walk.Walk):
         beside = beside or everything()
         if not beside.hits(target):
             return found
+        if before is None:
+            before = state()
+            other, last = solve(beside), True
+        else:
+            other, last = first, False
         # A place that has a border goes before one that is just as close and has none.
-        other = first or solve(beside)
-        if far(other) <= far(found) + (enter if area.late else 0):
+        best = far(other) <= far(found) + (enter if area.late else 0)
+        if best:
             self.beside = beside
-            return solve(beside) if first else other  # What is marked belongs to the last one.
-        return found if first else solve(area)
+        if best != last:
+            again(before)
+        return other if best else found
 
     def _short(self, result, target, area):
         """Does the wire end further from the pointer than the border of the area is?"""
@@ -844,24 +1045,20 @@ class Steer(path_walk.Walk):
             close = area.outside(target, hypot(target.x - start.x, target.y - start.y) + grid, 1)
             if close and close[0].distance(start) <= 1.5 * max(native_snap.pitches(ed)):
                 # Nothing is closer than the last click. Add nothing to the wire, not even one step.
-                return self._judge(path, points, [start], net, None, odd)[0]
+                return self._stay(path, points, net, odd)
         worst, wrong = self._near(path, points, area, net, mode, odd)
         if worst and not wrong:
             end = _end(worst)
-            if not tight and len(points) > 2 and end.distance(target) > start.distance(target):
-                return self._judge(path, points, [start], net, None, odd)[0]  # The last click is closer. Do not fly away.
+            if not tight and end.distance(target) > start.distance(target):
+                return self._stay(path, points, net, odd)  # The last click is closer. Do not fly away.
             # A stub away from the pointer is no wire, and neither is a step along the border.
             if not tight or (end.distance(target) < start.distance(target)
                              and not (area.hits(target) and worst.path.length() < width / 2)):
                 return self._further(path, points, area, worst, target, net, odd)
-        if tight and len(points) > 2:
-            # A click fixed this corner closer to the border than any bend can be. It does not move (#409).
-            return self._judge(path, points, [start], net, None, odd)[0]
         if tight:
-            # Nothing is legal around here. The wire stays where it began, and never begins elsewhere (#409).
-            trial = path.dup()
-            trial.points = [start, start]
-            return path_walk._Result(trial, pya.Polygon(), [], "", None)
+            # Nothing is legal around here, or a click fixed this corner closer to the border than any bend can be.
+            # The wire stays there, and never begins elsewhere (#409).
+            return self._stay(path, points, net, odd)
         # No distance to other metal, but the wide lead of a pad, or a neck where the wire leaves its own metal.
         # A stub at the start, or a wire that mostly misses the pointer, would only hide the reason.
         grid_rule = self.hooks.work.process.grid_rule
@@ -872,6 +1069,8 @@ class Steer(path_walk.Walk):
             for legs in [rest] if rest else self._legs(points, q, mode, area, True, width):
                 result, stops = self._judge(path, points, legs, net, choice, odd)
                 if not stops:
+                    if area.hits(target) and _end(result).distance(target) > start.distance(target):
+                        return self._stay(path, points, net, odd)
                     return result if rest else self._further(path, points, area, result, target, net, odd)
         if len(points) > 2 and (worst is None or wrong and (all(f.rule == "INVALID" for f in wrong)
                                                             or isinstance(area, Past) and not near)):
@@ -879,7 +1078,22 @@ class Steer(path_walk.Walk):
             return self._judge(path, points, [start], net, None, odd)[0]
         if near:
             return None  # Not every rule is part of the area. The native corrections know more of them.
+        if (len(points) > 2 and wrong and all(f.kind == "width" for f in wrong)
+                and worst.path.num_points() == len(points) and area.hits(target)):
+            # Between two corners the only fallback can be a one-grid stub pointing away
+            # from the hand. Check the wire at the last click, without that invented bend.
+            step = _end(worst) - start
+            if step.sq_length() == grid * grid and step.sprod(target - start) < 0:
+                return self._stay(path, points, net, odd)
         return worst
+
+    def _stay(self, path, points, net, odd):
+        """The wire that ends at its last click. Before it has a length, nothing is wrong with it."""
+        if len(points) > 2:
+            return self._judge(path, points, [points[-2]], net, None, odd)[0]
+        trial = path.dup()
+        trial.points = [points[0], points[0]]
+        return path_walk._Result(trial, pya.Polygon(), [], "", None)
 
     def prepare(self, path):
         """Compute what the next motions need, one missing part per step: the area here and the one for metal close to the pointer.
@@ -901,8 +1115,9 @@ class Steer(path_walk.Walk):
                        key=lambda p: min(e.distance_abs(points[-1]) for e in p.each_edge()))
         ends = [points[-1], *(p.point_hull(0) for p in metal[:AHEAD])]
         masks = work.process.crossings(layer)
+        view = ed.view.box().to_itype(ed.dbu)
         for at, beside in [(at, False) for at in ends] + [(at, True) for at in ends]:
-            line, known = [*points[:-1], at], list(self.areas.values())
+            line, known = [*points[:-1], at], self.areas.copy()
             shown = hooks.work, self.area
             try:
                 self._tie(line, path)
@@ -917,9 +1132,11 @@ class Steer(path_walk.Walk):
                     area = self._beside(wire, width, line, area)
             finally:
                 hooks.work, self.area = shown  # It is not on display.
-            if not any(area is a for a in known):
+            # _place puts the last key at the end. Checking a wire's masks
+            # takes a step even when it can use the first point's area.
+            if known.get(next(reversed(self.areas))) is not area:
                 yield
-            for step in area.steps():
+            for step in area.steps(view):
                 step()
                 yield
 
@@ -1182,8 +1399,21 @@ class Steer(path_walk.Walk):
         if (far <= snap_pick.SEARCH * px or end.distance(target) >= far - snap_pick.SWITCH * px
                 or (end - corner).sprod(way) <= 0 or area.entry(corner, end) is not None):
             return None
-        lines, across = tracking.lines, int(bool(way.x))
-        result, faults = self._judge(path, points, [corner, end], net, self._line(target, points[-2], end, across, path.width), odd, True)
+        pen = pya.Box(corner, corner).enlarged(path.width // 2)
+        start, ways, ahead = points[-2], [(corner, end)], _unit(corner - points[-2])
+        if ahead and not ahead.sprod(way) and _touches(area.own, pen):
+            # The pointer is on this metal. The bend goes on through it, up to what holds it back there.
+            at = self._corner(path, area, start, corner, ahead, end - corner, (target - start).sprod(ahead), True)
+            if at is not None and (at - corner).sprod(ahead) > 0:
+                ways.insert(0, (at, end + (at - corner)))
+        lines, across, alien = tracking.lines, int(bool(way.x)), _touches(area._others, pen)
+        for corner, end in ways:
+            choice, faults = self._line(target, start, end, across, path.width), True
+            if alien and not choice:
+                break  # The pointer has left this metal, and nothing would show why the wire is still on it.
+            result, faults = self._judge(path, points, [corner, end], net, choice, odd, True)
+            if not faults:
+                break
         tracking.lines = lines  # The pointer still leaves the ``other`` end as before.
         return None if faults else result
 
@@ -1259,8 +1489,8 @@ class Steer(path_walk.Walk):
         return None if stops else found
 
     def _near(self, path, points, area, net, mode, odd):
-        """The best result close to the pointer, and what is wrong with it."""
-        width, worst = path.width, (None, [])
+        """The best result close to the pointer, and what is wrong with it. One further away than the start comes last."""
+        width, worst, further, limit = path.width, (None, []), None, points[-2].distance(points[-1])
         for choice, q in self._gap(points, area, net, width, path.end_ext):
             for legs in self._legs(points, q, mode, area, False, width):
                 result, stops = self._judge(path, points, legs, net, choice, odd)
@@ -1271,6 +1501,9 @@ class Steer(path_walk.Walk):
             loose = not choice.guides and choice.kind in ("", f"{gap_snap.label(False)} {area.layer}")
             for legs in self._legs(points, choice.point, mode, area, loose, width):
                 result, stops = self._judge(path, points, legs, net, choice, odd)
+                if not stops and _end(result).distance(points[-1]) > limit:
+                    further = further or result
+                    continue
                 if not stops:
                     return result, stops
                 joined = None
@@ -1280,7 +1513,7 @@ class Steer(path_walk.Walk):
                     return joined, []
                 if worst[0] is None:
                     worst = result, stops
-        return worst
+        return (further, []) if further else worst
 
     def _level(self, points, zone, found):
         """The points found outside of a zone. A wire that is straight but for the hand comes first.

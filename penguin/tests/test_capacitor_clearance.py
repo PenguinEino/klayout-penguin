@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 import pya
-from penguin import reports, schematic_tr1um
+from penguin import editor, reports, schematic_tr1um, ui, verify
 from penguin.physical import Physical
 from penguin.tr1um import TR1UM
 
@@ -17,6 +17,9 @@ B, R = pya.Box, pya.Region
 WELL = B(0, 0, 80000, 80000)
 ACTIVE = B(25000, 25000, 55000, 55000)
 RULES = {"GA.CX", "GA.AN", "GA.AP", "GC.GR", "GC.S1", "AC.WC", "AN.WC", "WN.AN", "WN.AP"}
+# One path and two distinct rectangles with precisely the same outline.
+BEND = pya.Path([pya.Point(0, 11100), pya.Point(71100, 11100), pya.Point(71100, 70000)], 2200)
+LEGS = B(0, 10000, 72200, 12200), B(70000, 12200, 72200, 70000)
 
 
 def insert(top, layer, shape):
@@ -37,7 +40,7 @@ def markers(issues):
     return Counter((v.rule, "overlap" in v.message, v.box) for v in issues if v.rule in RULES)
 
 
-def official(top, folder):
+def official(top, folder, rules=RULES):
     gds, report = folder / "cap.gds", folder / "cap.lyrdb"
     top.write(str(gds))
     deck = Path(os.environ["PDK_ROOT"]) / TR1UM.name / TR1UM.drc_deck
@@ -55,7 +58,7 @@ def official(top, folder):
     for item in db.each_item():
         name = db.category_by_id(item.category_id()).name()
         rule = name.partition(":")[0]
-        if rule in RULES:
+        if rule in rules:
             box = B()
             for value in item.each_value():
                 for geom in reports._geometry(value):
@@ -167,6 +170,254 @@ class CapacitorClearance(unittest.TestCase):
             self.assertFalse(markers(before.check("N", {"GC": R(route)}, provisional=True)))
             insert(top, "GC", route)
             self.assertNotIn("GA.CX", {v.rule for v in Physical(top, []).report(True)})
+
+    def test_ac_inside_a_bend(self):
+        """#612 Compare new AC.GC edges, including those far from both legs of a GC path."""
+        def check(existing, added, old, new):
+            ly, top = fixture(("AC", ACTIVE), *existing)
+            before = Physical(top, [])
+            preview = before.local_drc({"GC": R(added)})
+            insert(top, "GC", added)
+            after = Physical(top, [])
+
+            def edges(issues):
+                return [v for v in issues if v.rule == "AC.GC"]
+
+            self.assertEqual(len(edges(before.report(True))), old)
+            delta = edges(after.violations_since(before, True))
+            self.assertEqual(len(delta), new)
+            self.assertCountEqual(edges(preview), delta, str(added))
+
+        bend = BEND
+        check([], bend, 0, 4)
+        check([("AC", ACTIVE.moved(100000, 0))], bend, 0, 4)
+        check([("GR", ACTIVE.enlarged(1400))], bend, 0, 4)
+        check([], B(0, 10000, 70000, 12200), 0, 0)
+        check([], next((R(ACTIVE.enlarged(8000)) - R(ACTIVE.enlarged(5000))).each()), 0, 4)
+        plate = ACTIVE.enlarged(1400)
+        extension = B(plate.right, 35000, 70000, 37200)
+        check([("GC", plate)], extension, 0, 1)
+        perforated = next((R(plate) - R(B(35000, 35000, 45000, 45000))).each())
+        check([("GC", perforated)], extension, 0, 1)
+
+        for margin in (1399, 1400, 1401):
+            with self.subTest(margin=margin):
+                plate = ACTIVE.enlarged(margin)
+                check([("GC", plate)], bend, 0 if margin == 1400 else 4, 0)
+                # GC on the opposite side can already put all four edges in scope.
+                side = B(ACTIVE.right + margin, 18000, 64000, 62000)
+                old = 4 if margin <= 1400 else 0
+                check([("GC", side)], bend, old, 4 - old)
+                check([("GC", side)], B(16000, 18000, ACTIVE.left - margin, 62000), old, 0)
+
+        # Both ends continue beyond the bridge's halo. Connecting them
+        # brings the AC into scope, while a gap of just one DBU does not.
+        arms = [("GC", B(0, 10000, 60000, 12200)), ("GC", B(60000, 10000, 70000, 12200)),
+                ("GC", B(70000, 20000, 72200, 24000)), ("GC", B(70000, 24000, 72200, 70000))]
+        for overlap in (-1, 0, 1):
+            with self.subTest(overlap=overlap):
+                check(arms, B(70000, 10000, 72200, 20000 + overlap), 0, 0 if overlap < 0 else 4)
+
+    def test_same_outline_new_edges(self):
+        """#621 Old merged edges must not cancel new per-shape edges, even in the same place."""
+        ly, top = fixture()
+        expected = Counter()
+        for i, layer in enumerate(("GC", "AN")):
+            rule = "AC." + layer
+            for j in range(2):
+                # Separate sites for split only and split plus a path, in one official run.
+                offset = pya.Trans(120000 * (2*i + j), 0)
+                insert(top, "AC", ACTIVE.transformed(offset))
+                for leg in LEGS:
+                    insert(top, layer, leg.transformed(offset))
+                if not j:
+                    continue
+                before = Physical(top, [])
+                path = BEND.transformed(offset)
+                trial = {layer: R(path)}
+                old = before.report(True)
+                with before.alternatives(layer):
+                    preview = before.local_drc(trial)
+                    self.assertEqual([v.rule for v in preview], [rule] * 4)
+                    self.assertFalse(before.local_drc({layer: R(LEGS[0].transformed(offset))}))
+                    self.assertEqual(before.local_drc(trial), preview)
+                for v in preview:
+                    expected[v.rule, False, v.box] += 1
+                shape = insert(top, layer, path)
+                after = Physical(top, [])
+                self.assertTrue((before.layers[layer] ^ after.layers[layer]).is_empty())
+                self.assertFalse(after.same_inputs(before))
+                after.take_checks(before)
+                self.assertEqual(after.report(True), old)
+                self.assertEqual(after.violations_since(before), preview)
+                # The post-edit display asks about completion without any previous state.
+                self.assertTrue(all(after._awaits(v, None, True) for v in preview))
+                for undo in (False, True):
+                    self.assertEqual(after.new_issues(before, True, all_blocking=True, undo=undo), preview)
+                    self.assertFalse(after.new_issues(before, False, undo=undo))
+                self.assertFalse(after.local_drc(trial))
+                shape.delete()
+                fixed = Physical(top, [])
+                self.assertFalse(fixed.violations_since(after))
+                self.assertTrue(fixed.same_inputs(before))
+                insert(top, layer, path)
+                self.assertEqual(Physical(top, []).violations_since(fixed), preview)
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(tempfile.mkdtemp(prefix="edges-", dir=os.environ.get("PENGUIN_RESULTS", temp)))
+            self.assertEqual(official(top, folder, {"AC.GC", "AC.AN"}), expected)
+
+    def test_shape_baseline(self):
+        """A linked or unlinked child changes partition, but neither transform nor covered area."""
+        def binding(inst):
+            return "child"
+
+        for layer in ("GC", "AN"):
+            ly, top = fixture()
+            child = ly.create_cell("CHILD")
+            top.insert(pya.CellInstArray(child.cell_index(), pya.Trans(1, True, -8000, 18000)))
+            for leg in LEGS:
+                insert(child, layer, leg)
+            shapes = child.shapes(ly.layer(*TR1UM.layers[layer]))
+
+            def snapshot():
+                return Physical(top, []), Physical(top, []).capture_placements(top, binding)
+
+            def matches(pair, wanted):
+                for state, linked in zip(pair, (None, binding)):
+                    self.assertEqual(state.matches(top, [], linked), wanted)
+                    if not wanted:
+                        self.assertFalse(state.matches(top, [], linked, identities=True))
+
+            bare = snapshot()
+            ac = insert(child, "AC", ACTIVE)
+            matches(bare, False)
+            split = snapshot()
+            first = {"AC": split[0].layers["AC"]}
+            self.assertEqual([v for v in bare[0].local_drc(first) if v.rule == "AC." + layer],
+                             [v for v in split[0].new_issues(bare[0], True) if v.rule == "AC." + layer])
+            shapes.clear()
+            for leg in reversed(LEGS):
+                insert(child, layer, leg)
+            matches(split, True)
+            self.assertTrue(Physical(top, []).same_inputs(split[0]))
+            shapes.clear()
+            insert(child, layer, BEND)
+            matches(split, False)
+            single = snapshot()
+            matches(single, True)
+            self.assertEqual([v.rule for v in single[0].new_issues(split[0], True)], ["AC." + layer] * 4)
+            ac.delete()
+            matches(single, False)
+            self.assertFalse(any(v.rule == "AC." + layer for v in Physical(top, []).new_issues(single[0], True)))
+
+    def test_partition_history(self):
+        """The split state is between two edits. Both neighbours add the same four errors."""
+        window = ui.panel.window
+        for layer, far in (("GC", None), ("AN", None), ("GC", "GC"), ("AN", "AN"), ("GC", "AC"), ("AN", "AC")):
+            cv = window.create_layout(TR1UM.name, 1)
+            self.addCleanup(window.close_current_view)
+            top = cv.layout().create_cell("CAP")
+            cv.cell = top
+            insert(top, "AC", ACTIVE)
+            for leg in LEGS:
+                insert(top, layer, leg)
+            extra = insert(top, layer, BEND)
+            ed = ui.panel.add_editor(window.current_view(), top)
+            ed.mode = "Notify"
+            ed.view.clear_transactions()
+            original = verify.revision(top)
+            ed.view.transaction("Remove overlay")
+            extra.delete()
+            if far:
+                insert(top, far, ACTIVE.moved(200000, 0))
+            ed.view.commit()
+            split = verify.revision(top)
+            self.assertNotEqual(original, split)
+            if far:
+                # A different incomplete capacitor does not explain the new edges here.
+                ed.mode = "Enforce"
+                if far == "AC":
+                    ed.view.transaction("Start another capacitor")
+                    insert(top, far, ACTIVE.moved(300000, 0))
+                    ed.view.commit()
+                    self.assertNotEqual(verify.revision(top), split)
+                    window.cm_undo()
+                    self.assertEqual(verify.revision(top), split)
+                ed.view.transaction("Overlay and add another shape")
+                insert(top, layer, BEND)
+                insert(top, far, ACTIVE.moved(300000, 0))
+                ed.view.commit()
+                self.assertIn("AC." + layer, ed.rejected)
+                self.assertEqual(verify.revision(top), split)
+                ed.mode = "Notify"
+            ed.view.transaction("Replace legs")
+            top.shapes(cv.layout().layer(*TR1UM.layers[layer])).clear()
+            insert(top, layer, BEND)
+            if far:
+                insert(top, far, ACTIVE.moved(300000, 0))
+            ed.view.commit()
+            single = verify.revision(top)
+            self.assertNotEqual(single, split)
+            window.cm_undo()
+            ed.mode = "Enforce"
+            for go, back, destination in ((window.cm_undo, window.cm_redo, original),
+                                          (window.cm_redo, window.cm_undo, single)):
+                for _ in range(2):
+                    go()
+                    self.assertIn("AC." + layer, ed.rejected)
+                    self.assertEqual(verify.revision(top), split)
+                    self.assertTrue(window.manager().has_undo() and window.manager().has_redo())
+                ed.mode = editor.WHILE_DRAWING
+                go()
+                self.assertEqual(verify.revision(top), destination)
+                ed.mode = "Enforce"
+                back()
+                self.assertEqual(verify.revision(top), split)
+                self.assertTrue(window.manager().has_undo() and window.manager().has_redo())
+            self.doCleanups()
+
+    def test_other_shape_in_search(self):
+        """Another shape can reach the same search box, even from the opposite side of the AC."""
+        around = pya.Path([pya.Point(-10000, 20000), pya.Point(-10000, 82000), pya.Point(62000, 82000)], 2200)
+        for layer, distance in (("GC", 1400), ("AN", 2800)):
+            side = B(20000, 18000, ACTIVE.left - distance, 62000)
+            for other, count in ((side, 3 if layer == "AN" else 4), (around, 4)):
+                ly, top = fixture(("AC", ACTIVE), (layer, LEGS[0]), (layer, LEGS[1]))
+                split = Physical(top, [])
+                insert(top, layer, BEND)
+                insert(top, layer, other)
+                overlay = Physical(top, [])
+                new = [v for v in overlay.new_issues(split, True, undo=True) if v.rule == "AC." + layer]
+                self.assertEqual(len(new), count)
+                self.assertEqual(overlay.lasting(new, split, undo=True), new)
+
+    def test_return_to_unfinished_ring(self):
+        """The last side can still be undone. This changes the mask, not just its partition."""
+        window = ui.panel.window
+        cv = window.create_layout(TR1UM.name, 1)
+        self.addCleanup(window.close_current_view)
+        top = cv.layout().create_cell("CAP")
+        cv.cell = top
+        insert(top, "WN", WELL)
+        insert(top, "AC", ACTIVE)
+        for box in (B(20000, 20000, 60000, 22200), B(20000, 22200, 22200, 57800),
+                    B(57800, 22200, 60000, 57800)):
+            insert(top, "AN", box)
+        ed = ui.panel.add_editor(window.current_view(), top)
+        ed.mode = "Enforce"
+        ed.view.clear_transactions()
+        before = verify.revision(top)
+        ed.view.transaction("Close ring")
+        insert(top, "AN", B(20000, 57800, 60000, 60000))
+        ed.view.commit()
+        closed = verify.revision(top)
+        self.assertNotEqual(closed, before)
+        window.cm_undo()
+        self.assertEqual(verify.revision(top), before)
+        ed.refresh()
+        self.assertIn("AC.AN", [v.rule for v in ed.issues])
+        window.cm_redo()
+        self.assertEqual(verify.revision(top), closed)
 
 
 if __name__ == "__main__":

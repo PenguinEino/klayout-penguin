@@ -111,6 +111,9 @@ private:
   void move_cancel ();
   void open_editor_hooks ();
   void resume_move ();
+  void layer_list_changed (int flags);
+  void layer_tab_changed (int);
+  void layers_hidden ();
   void issue_edit_events (bool adjust = false);
   bool check_final_move (lay::Editables &editables, lay::SelectionPreflight::Action action, const db::DCplxTrans &tr);
 };

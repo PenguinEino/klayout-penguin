@@ -21,6 +21,7 @@ here = Path(__file__).resolve().parent
 sys.path[:0] = [str(here), str(here.parent / "xschem")]
 import examples
 import official
+import plain_circuits
 import plain_flow
 
 app, qt = pya.QApplication, pya.Qt
@@ -469,6 +470,28 @@ class Drawing(unittest.TestCase):
         self.pause()
         if errors:
             raise errors[0]
+
+
+class BareNand(Drawing):
+    """The two rows of bare PCells used for the NAND2 wiring and marker tests."""
+    example = "nand"
+
+    def place_devices(self):
+        # In the overview a pixel spans several grid steps. The two gates
+        # must line up for a box from one to the other to be 1 µm wide.
+        self.zoom(-10, -8, 24, 36)
+        targets = plain_circuits.PLACES["NAND2"]
+        self.place(**targets)
+        placed = {name: inst.dtrans.disp for _, name, inst in placement.entries(self.top, self.ed.project)}
+        for name, xy in targets.items():
+            self.assertEqual(placed[name], pya.DVector(*xy), name)
+
+    def place_with_ports(self):
+        self.place_devices()
+        self.zoom(-70, -60, 170, 110)
+        for name, xy in plain_circuits.PORTS["NAND2"].items():
+            self.move_port(name, *xy)
+        self.zoom(-20, -18, 40, 52)
 
 
 def main(case):

@@ -304,7 +304,7 @@ public:
 
     for (lay::LayerPropertiesConstIterator l = view->begin_layers (); ! l.at_end (); ++l) {
 
-      if (l->is_visual ()) {
+      if (l->is_visual () && view->is_layer_visible (*l)) {
 
         int cv_index = l->cellview_index ();
 

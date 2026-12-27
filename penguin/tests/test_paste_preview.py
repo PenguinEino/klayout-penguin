@@ -171,8 +171,8 @@ class PastePreview(unittest.TestCase):
         case.mode("select")
         case.mouse(88, 100)
         case.command("cm_duplicate_interactive")
-        # KLayout delivers each motion several times, see layMove.cc. One check serves them all.
-        for x in (112, 113, 112):
+        # A single dispatch moves the ghost once. A new event may have the same coordinates.
+        for x in (112, 112, 113, 112):
             with patch.object(stock_draw, "preview_paste", wraps=stock_draw.preview_paste) as check:
                 case.mouse(x, 100, click=False)
             self.assertEqual(check.call_count, 1)

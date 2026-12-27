@@ -94,7 +94,8 @@ class _Sheet(pya.QWidget):
         light = dimension.light(view)
         # Everything below is in pixels of the screen, not in the larger units of Qt.
         ratio = view.viewport_width() / self.width
-        trans, height = view.viewport_trans(), round(self.height * ratio)
+        height = round(self.height * ratio)
+        frame = view.viewport_trans(), ratio, self.width, height
         # Cut far outside, so that rounding the cut end does not turn the visible part.
         area = pya.DBox(0, 0, self.width * ratio, height).enlarged(4000, 4000)
         painter = pya.QPainter(self.asQPaintDevice())
@@ -102,19 +103,15 @@ class _Sheet(pya.QWidget):
             painter.scale(1 / ratio, 1 / ratio)
             strokes = {level: [] for level in _LEVELS}
             for line in self.lines:
-                strokes[line.level] += line.strokes(trans, ratio)
-            for level, edges in strokes.items():
-                seen = [edge.clipped(area) for edge in edges]
-                seen = [(pya.QPointF(round(e.x1), height - round(e.y1)), pya.QPointF(round(e.x2), height - round(e.y2)))
-                        for e in seen if e is not None]
-                for color, mode in _passes(level, light) if seen else ():
+                strokes[line.level].extend(line.pixels(frame, area))
+            for level, points in strokes.items():
+                for color, mode in _passes(level, light) if points else ():
                     pen = pya.QPen(color)
                     pen.setWidthF(max(1, math.floor(WIDTH * ratio + 0.5)))
                     pen.setCosmetic(True)
                     painter.setPen(pen)
                     painter.setCompositionMode(mode)
-                    for a, b in seen:
-                        painter.drawLine(a, b)
+                    painter.drawLines(points)
         finally:
             painter.end()
 
@@ -191,6 +188,7 @@ class Line:
     def __init__(self, view, shape, level=REST):
         # An edge, or a box around a place that lacks only a via.
         self.view, self.shape, self._level = view, shape, level
+        self._frame = None
         self.alive = True
         self.sheet = None
         self._attach()
@@ -218,8 +216,22 @@ class Line:
             self._update()
 
     def _update(self):
+        self._frame = None
         if self.sheet is not None and not self.sheet._destroyed():
             self.sheet.update()
+
+    def pixels(self, frame, area):
+        """Keep screen endpoints for the lines that stay put while another line moves."""
+        if self._frame != frame:
+            trans, ratio, _, height = frame
+            points = []
+            for edge in self.strokes(trans, ratio):
+                e = edge.clipped(area)
+                if e is not None:
+                    points.append(pya.QPointF(round(e.x1), height - round(e.y1)))
+                    points.append(pya.QPointF(round(e.x2), height - round(e.y2)))
+            self._frame, self._points = frame, points
+        return self._points
 
     def strokes(self, trans, ratio=1):
         shape = self.shape.transformed(trans)

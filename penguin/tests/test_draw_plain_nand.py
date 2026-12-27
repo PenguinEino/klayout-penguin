@@ -7,12 +7,10 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from circuit_drawing import Drawing, main, panel, schematic
+from circuit_drawing import BareNand, main, panel, schematic
 
 
-class PlainNand(Drawing):
-    example = "nand"
-
+class PlainNand(BareNand):
     def open(self):
         return {v.nets[0]: v.message for v in panel.require().issues if v.rule == "OPEN"}
 
@@ -25,10 +23,7 @@ class PlainNand(Drawing):
         # Nothing but the PCells of the PDK comes from the schematic.
         for inst in schematic._instances(self.ed.top, self.ed.project).values():
             self.assertEqual((inst.is_pcell(), inst.cell.library().name()), (True, "TR-1um"))
-        self.place(M3=(0, 0), M2=(12, 0), M7=(0, 28), M1=(12, 28))
-        for name, x, y in (("A", -10, 9), ("B", 5, 9), ("Y", 20, 9), ("VDD", 4, 45), ("GND", -2, -10)):
-            self.move_port(name, x, y)
-        self.zoom(-20, -18, 40, 52)
+        self.place_with_ports()
         self.shot("placed")
         # Unfinished, not wrong: no short, and the missing body contacts are open nets.
         self.assertNotIn("SHORT", self.rules())

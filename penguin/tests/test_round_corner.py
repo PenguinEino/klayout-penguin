@@ -20,7 +20,7 @@ import shards
 from test_path_turn import B, BACK, ENTER, P, PathKeepout, R, SIZES, STEP, Turn, WIDTH, editor, gui, hooks, marks, panel, qt
 from penguin import path_grid, snap_marks, snap_pick
 
-WAYS = [pya.Trans(n) for n in range(8)]  # 4 sides, and mirrored.
+WAYS = [pya.Trans(n, mirror) for mirror in (False, True) for n in range(4)]
 SHARES = [(layer, WAYS[i::2]) for layer in SIZES for i in (0, 1)]
 # The line in front of the corner that the wire keeps, in x + y. The spacing itself is 1.98, 2.83 and 1.70.
 CLOSEST = {"M1": 2000, "M2": 2850, "GC": 1700}
@@ -112,9 +112,11 @@ class Round(Turn):
     def ways(self):
         """(the dashed lines, the directions in the circle), turned back to the way from the left."""
         back, found = self.turn.inverted(), [m for m in hooks.guides if not m._destroyed()]
-        lines = [back * m.edge.to_itype(.001) for m in found if type(m) is snap_marks.Way]
+        # Mirroring an Edge swaps its ends to keep its interior on the same side.
+        # A guide instead runs from the turn to the next click, even in a mirror.
+        lines = [m.edge.to_itype(.001) for m in found if type(m) is snap_marks.Way]
         ways = [back * pya.Vector(round(m.way.x), round(m.way.y)) for m in found if type(m) is snap_marks.Node and m.way]
-        return [(Spot(e.p1.x, e.p1.y), Spot(e.p2.x, e.p2.y)) for e in lines], ways
+        return [(back * e.p1, back * e.p2) for e in lines], ways
 
     def to_edge(self, layer, tool, way=pya.Trans(), shapes=(METAL,), angle="any"):
         """A drawing that runs along the metal from its last click. Returns the points up to there."""
@@ -506,6 +508,64 @@ class Round(Turn):
                                      else [self.first, turn, back])
                     self.assertFalse(self.red())
                 self.doCleanups()
+
+    def test_wait_between_corners(self):
+        """No diagonal fits. A click must not add a one-grid bend away from the pointer."""
+        turn, back = corner("M1")
+        stop = turn - pya.Vector(STEP, 0)
+        for way in WAYS:
+            for resume in (False, True):
+                with self.subTest(way=str(way), resume=resume):
+                    self.begin("M1", [METAL, B(3250, 3300, 10250, 9300)], way)
+                    self.go(turn, click=True)
+                    self.go(back, 0, STEP)
+                    points = [self.first, stop]
+                    self.assertEqual(self.points(), points)
+                    self.assertFalse(self.red())
+                    self.go(back, 0, STEP, click=True)
+                    if resume:
+                        points.append(P(stop.x, 6300))
+                        self.go(points[-1], click=True)
+                    self.assertEqual(self.points(), points)
+                    self.assertFalse(self.red())
+                    self.finish()
+                    wire = R(pya.Path([way * p for p in points], 1800).polygon())
+                    self.assertTrue((self.shapes() ^ (self.old | wire)).is_empty())
+                    self.assertFalse(editor.snapshot(self.top, None).report(True))
+                    self.undo()
+                self.doCleanups()
+
+    def test_intended_step_and_return(self):
+        """The hand can still add one grid step, double back over the same wire and turn."""
+        turn, _ = corner("M1")
+        self.begin("M1", [])
+        self.go(turn, click=True)
+        self.zoom()
+        step = turn + pya.Vector(STEP, 0)
+        self.go(step, click=True)
+        self.assertEqual(self.points(), [self.first, turn, step])
+        back, end = P(-1500, turn.y), P(-1500, 4800)
+        self.go(back, click=True)
+        self.go(end, click=True)
+        self.assertEqual(self.points(), [self.first, turn, step, back, end])
+        self.assertFalse(self.red())
+        self.finish()
+        self.assertFalse(editor.snapshot(self.top, None).report(True))
+        self.undo()
+
+    def test_intended_short_bend(self):
+        """In open space a one-grid bend towards the pointer still fails the width check."""
+        turn, _ = corner("M1")
+        self.begin("M1", [])
+        self.go(turn, click=True)
+        self.zoom()
+        self.go(turn, 0, STEP)
+        self.assertIn("M1.W1", {f.rule for f in hooks.faults})
+        self.go(turn, 0, STEP, click=True)
+        self.key(qt.Key_Return)
+        gui.settle()
+        self.assertTrue(self.ed.guard.vetoed)
+        self.assertTrue((self.shapes() ^ self.old).is_empty())
 
     def test_own_net(self):
         """Around other metal of its own net the wire leaves the same gap, and it still joins it at the side."""

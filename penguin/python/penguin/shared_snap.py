@@ -1,7 +1,48 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Common axial corrections for one native gesture, in definition DBU."""
-from . import landmarks, native_snap, occurrences, partial_snap, snap_pick
+from . import air_lines, landmarks, native_snap, occurrences, partial_snap, snap_pick
 from .tech import pya
+
+
+def shorted(ed, changes):
+    """Does the selection join two owners at this position?
+
+    A contact can be present both under the pointer and at a landmark.
+    Comparing those two sets alone then misses a short. Count the owners
+    of each connected group separately, including connections through a
+    stationary piece without a net. Never count a vacated source as a peer.
+    """
+    base, links, moving, owners = ed.base, air_lines.Sets(), {}, {}
+    for key, poly in changes.items():
+        layer, old = key[:2]
+        if layer not in base.tech.routing:
+            continue
+        metal, bounds = pya.Region(poly), poly.bbox()
+        owners[key] = base.probe(layer, old.point_hull(0))
+        peers = base._neighbors[layer]
+        for previous, other in moving.items():
+            if (previous[0] in peers and bounds.touches(other.bbox())
+                    and not metal.interacting(other).is_empty()):
+                links.join(key, previous)
+        moving[key] = metal
+        for peer in peers:
+            if peer not in base.tech.layers:
+                continue
+            for part in partial_snap.unselected(ed, changes, peer, bounds):
+                if metal.interacting(pya.Region(part)).is_empty():
+                    continue
+                at = peer, part.point_hull(0)
+                cluster = base._cluster(*at)
+                if cluster is not None:
+                    links.join(key, cluster)
+                    owners[cluster] = base.probe(*at)
+    groups = {}
+    for key, nets in owners.items():
+        combined = groups.setdefault(links.find(key), set())
+        combined.update(nets)
+        if len(combined) > 1:
+            return True
+    return False
 
 
 def _contact_change(ed, changes, trial, paths, *, preserve=False, join=False):

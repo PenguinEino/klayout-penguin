@@ -6,11 +6,14 @@ RULE = "ERR02"
 _KINDS = pya.Shapes.SPaths | pya.Shapes.SPolygons  # A box cannot.
 
 
+def fault(layer, box):
+    return Violation(RULE, f"{layer} outline crosses itself. Draw it without the overlap", layer, box)
+
+
 def faults(layer, region):
     """One violation per outline. ``region`` has raw shapes, not merged ones."""
     found = region.strange_polygon_check()
-    return [Violation(RULE, f"{layer} outline crosses itself. Draw it without the overlap", layer, p.bbox())
-            for p in found.merged().each()] if not found.is_empty() else []
+    return [fault(layer, p.bbox()) for p in found.merged().each()] if not found.is_empty() else []
 
 
 def untwisted(polygon):

@@ -6,7 +6,9 @@ and its spatial indexes. No preview writes to the layout. The process adapter
 lists the official rules without a local check. The deck remains the signoff.
 """
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from copy import copy
+from functools import cached_property
 import re
 from typing import NamedTuple
 import weakref
@@ -38,6 +40,16 @@ def _same_area(merged, other):
     return _same_polygons(merged, other) or (merged ^ other).is_empty()
 
 
+def _excess(issues, known):
+    """Unmatched occurrences, retaining the order and the actual new markers."""
+    remaining = Counter(known)
+    for issue in issues:
+        if remaining[issue]:
+            remaining[issue] -= 1
+        else:
+            yield issue
+
+
 def _windows(region, margin=0):
     """Only inspect the corridors occupied by a bent route, not its interior."""
     if region.is_box():
@@ -49,7 +61,19 @@ def _windows(region, margin=0):
     return [part.bbox().enlarged(margin) for part in parts.each()]
 
 
-def _near(shapes, windows):
+def _near(shapes, windows, unions=None):
+    if shapes.is_empty():
+        return pya.Region()
+    if unions is not None and len(windows) > 1:
+        # The next via may see the same polygons. Search every window
+        # again. Reuse only the union of identical hits on this mask.
+        hits = tuple(s for box in windows for s in shapes.each_touching(box))
+        saved = unions.get(shapes)
+        if saved is not None and saved[0] == hits:
+            return saved[1]
+        result = pya.Region([s.polygon for s in hits]).merged()
+        unions[shapes] = hits, result
+        return result
     result = pya.Region()
     for box in windows:
         for shape in shapes.each_touching(box):
@@ -79,6 +103,7 @@ class Physical:
     rewired = {}  # By cell and layer, drawn metal that Keep connected left alone.
     bodies = None  # Devices of the linked schematic, see device_edit
     _measured = None  # Copies of what _dimensions has found.
+    _matched_tree = None  # Exact records of a repeated hierarchy already compared with the flattened regions.
     tolerates_shorts = False  # Read in a mode where edits may leave shorts, see open_edits
     _whole, tied, names, shorted = None, frozenset(), frozenset(), False  # Of a drawing, see joined
 
@@ -96,6 +121,7 @@ class Physical:
                               pya.Region(top.begin_shapes_rec(i)).merged())
         self.process = self.tech.rules_type(self)
         self.process.texts = self.process.text_inputs(top)
+        self.process.shapes = self.process.shape_inputs(top)
         self._extract()
         self.unknown_labels = getattr(anchors, "unknown_labels", ())
         self.witnesses = getattr(anchors, "witnesses", ())
@@ -106,6 +132,7 @@ class Physical:
         self.given = [Anchor(*a) for a in anchors]
         self._keys, self._missing, self._cache, self._shorts = [], [], {}, {}
         self._standing = {}  # The faults around the last drawing on some layers, see local_drc().
+        self._alternate = None
         for a in self.given:
             if not a.net or a.layer not in self._conductors:
                 raise ValueError(f"Invalid anchor: {a}")
@@ -277,6 +304,33 @@ class Physical:
         self._root = top.cell_index()
         return self
 
+    def _repeated_tree(self, top):
+        """Read each definition once, including all occurrences. Keep no live shape or array handles."""
+        if not top.child_instances():
+            return None
+        layout = top.layout()
+        children, count = {}, 0
+        for index in [top.cell_index(), *top.called_cells()]:
+            children[index] = []
+            for inst in layout.cell(index).each_inst():
+                # owned_array copies single placements and regular grids. It
+                # cannot describe the other offsets of an OASIS repetition.
+                size = inst.size()
+                if inst.is_complex() or (size != 1 and not inst.is_regular_array()):
+                    return None
+                children[index].append(owned_array(inst))
+                count += size
+        if count < len(children):  # Each cell is used just once.
+            return None
+        layers = {k: layout.find_layer(*spec) for k, spec in self.tech.layers.items()}
+        records = {}
+        for index in children:
+            cell = layout.cell(index)
+            for k, li in layers.items():
+                if li is not None and not cell.shapes(li).is_empty():
+                    records[index, k] = tuple(p.dup() for p in pya.Region(cell.shapes(li)).each())
+        return top.cell_index(), children, records
+
     def matches(self, top, anchors, binding=None, *, identities=False):
         """Is this still the exact physical baseline for a new editor transaction?
 
@@ -289,7 +343,8 @@ class Physical:
                 or getattr(anchors, "unknown_labels", ()) != self.unknown_labels
                 or getattr(anchors, "witnesses", ()) != self.witnesses):
             return False
-        if self.process.text_inputs(top) != self.process.texts:
+        if (self.process.text_inputs(top) != self.process.texts
+                or self.process.shape_inputs(top) != self.process.shapes):
             return False
         if identities and not self._wires.matches(Wires(top, self.tech)):
             return False
@@ -302,6 +357,11 @@ class Physical:
                     and all(_same_area(v, self._definitions[k]) for k, v in definitions.items()))
         if hasattr(self, "_children"):
             return False
+        # An unchanged tree gives exactly the same input to every recursive
+        # iterator. A reordered or repartitioned layout can still match by area.
+        tree = self._repeated_tree(top)
+        if tree is not None and tree == self._matched_tree:
+            return True
         for k, spec in self.tech.layers.items():
             i = layout.find_layer(*spec)
             if i is None:
@@ -317,6 +377,7 @@ class Physical:
                 live.merged_semantics = True
                 if not (self.layers[k] ^ live).is_empty():
                     return False
+        self._matched_tree = tree
         return True
 
     def after_rollback(self, top):
@@ -510,7 +571,15 @@ class Physical:
         key = ("off_device", cluster)
         if key not in self._cache:
             net = self._circuit.net_by_cluster_id(cluster)
-            shapes = ((k, self._ext.shapes_of_net(net, r, True)) for k, r in self._conductors.items())
+            if "device_layers" not in self._cache:
+                # On imported layouts any diffusion or well rules out loose
+                # metal immediately. Look there before tracing cut enclosures.
+                layers = [k for k, r in self._conductors.items() if not r.is_empty()]
+                if self.bodies is None:
+                    layers.sort(key=self.process.terminal_masks.__contains__)
+                self._cache["device_layers"] = layers
+            shapes = ((k, self._ext.shapes_of_net(net, self._conductors[k], True))
+                      for k in self._cache["device_layers"])
             self._cache[key] = all(r.is_empty() or self.off_devices(k, r) for k, r in shapes)
         return self._cache[key]
 
@@ -620,6 +689,8 @@ class Physical:
         if drc:
             issues.extend(self._dimensions())
             issues.extend(completion)
+            if self.process.shapes and self._shape_issues:
+                issues.extend(_detached(_excess(self._shape_issues, issues)))
         self._cache[cache_key] = issues.copy()
         return issues
 
@@ -641,6 +712,27 @@ class Physical:
             return found
         return _detached(self._measured)
 
+    @cached_property
+    def _shape_issues(self):
+        # Never carried over by take_checks: a new partition can leave every
+        # merged mask unchanged, even when the deck finds new edges.
+        return _detached(self.process.shape_drc())
+
+    def _compare_shapes(self, previous, existing):
+        """Only the increase within each check counts. Show a shared marker once."""
+        drawn, old = Counter(self._shape_issues), Counter(previous._shape_issues)
+        if not drawn and not old:
+            return
+
+        def merged(state):
+            return Counter(v for v in state.whole._measured if v in drawn or v in old)
+
+        # Subtract before combining. An old merged marker cannot pay for a
+        # new drawn one, or vice versa. The report contains the larger count.
+        now = merged(self)
+        for v, added in ((drawn - old) | (now - merged(previous))).items():
+            existing[v] = max(drawn[v], now[v]) - added
+
     def same_inputs(self, previous, *, ignore_anchor_order=False):
         # Reassigning properties may change the native iterator order. That
         # also renumbers the unlinked child occurrences in local net names.
@@ -648,7 +740,8 @@ class Physical:
         anchors_match = self.given == previous.given
         if ignore_anchor_order and not anchors_match:
             anchors_match = _nets(self.given) == _nets(previous.given)
-        return (self.process.texts == previous.process.texts and anchors_match
+        return (anchors_match and self.process.texts == previous.process.texts
+                and self.process.shapes == previous.process.shapes
                 and self.unknown_labels == previous.unknown_labels
                 and self.witnesses == previous.witnesses
                 and all(_same_area(self.layers[k], old) for k, old in previous.layers.items()))
@@ -665,18 +758,32 @@ class Physical:
         # and report order for short localization and the first UI diagnostic.
         # Where edits may leave a short, its marker grows with every shape added
         # to either net. The nets that it joins tell whether it is a new one.
-        def key(v):
+        def key(state, v):
+            if v.rule in state.process.completion_rules:
+                site = state.process.completion_identity(v)
+                if site:
+                    return v.rule, v.layer, site
             return ("SHORT", v.nets) if self.tolerates_shorts and v.rule == "SHORT" else v
 
-        existing = Counter(map(key, previous.report(drc)))
+        existing = Counter(key(previous, v) for v in previous.report(drc))
         if drc:
             self.take_checks(previous)
         issues = []
-        for v in self.report(drc):
+        report = self.report(drc)
+        if drc and self.process.shapes:
+            self._compare_shapes(previous, existing)
+        for v in report:
+            identity = key(self, v)
+            if undo and v.rule in self.process.completion_rules and identity is v and not existing[v]:
+                # Undoing a wire extension changes the marker's whole outline.
+                # Charge the corresponding old marker once, just like an exact match.
+                added, removed = self._mask_changes(previous)
+                if not added and removed == {v.layer}:
+                    identity = self.process.extended_completion(v, self, previous) or v
             if all_blocking and v.blocking:
                 issues.append(v)
-            elif existing[key(v)]:
-                existing[key(v)] -= 1
+            elif existing[identity]:
+                existing[identity] -= 1
             elif v.rule != "OPEN" and not (undo and v.rule == "UNKNOWN"):
                 issues.append(v)
         if drc and not undo:
@@ -685,12 +792,21 @@ class Physical:
 
     def lasting(self, issues, previous, *, undo=False):
         """Only what no other shape can still complete. The rest stays in the list."""
-        return [v for v in issues if v.blocking or not self._awaits(v, previous, undo)]
+        fixed, result = None, []
+        for v in issues:
+            if v.blocking or not self._awaits(v, previous, undo):
+                result.append(v)
+            elif previous is not None and self.process.shapes and v.edges and v in self._shape_issues:
+                # The edit can also change unrelated masks. An edge that
+                # appears even with the old coverage is not a missing part.
+                if fixed is None:
+                    fixed = Counter(self.process.repartitioned_drc(previous.process)) - Counter(previous._shape_issues)
+                if fixed[v]:
+                    result.append(v)
+                    fixed[v] -= 1
+        return result
 
-    def _awaits(self, fault, previous, undo):
-        """Another shape can still complete this. Undo may return to such a state."""
-        if undo:
-            return self.process.awaits(fault, {None}, set()) or self._unfinished(fault)
+    def _mask_changes(self, previous):
         if not hasattr(self, "_grown") or self._grown[0]() is not previous:
             added, removed = set(), set()
             for k, region in self.layers.items():
@@ -700,8 +816,22 @@ class Physical:
                         added.add(k)
                     if not (old - region).is_empty():
                         removed.add(k)
-            self._grown = weakref.ref(previous), added, removed
-        _, added, removed = self._grown
+            self._grown = weakref.ref(previous), (added, removed)
+        return self._grown[1]
+
+    def _awaits(self, fault, previous, undo):
+        """Another shape can still complete this. Undo may return to such a state."""
+        site = fault.rule in self.process.completion_rules and self.process.completion_identity(fault)
+        if undo and not site:
+            return self.process.awaits(fault, {None}, set()) or self._unfinished(fault)
+        added, removed = self._mask_changes(previous)
+        if site:
+            # A rigid move already matched its own earlier marker. Another
+            # device losing its contact must not borrow that one's allowance.
+            if undo:
+                return not added and self.process.completion_step(fault, previous, undo=True)
+            return (not removed and self.process.awaits(fault, added, removed)
+                    and self.process.completion_step(fault, previous, undo=False))
         if removed:
             # Moving an unfinished shape leaves as much unfinished as before.
             rest = [sum(v.rule == fault.rule for v in state.report(True)) for state in (previous, self)]
@@ -1011,7 +1141,7 @@ class Physical:
             for p in hits.each():
                 yield k, p, self.probe(k, p.point_hull(0))
 
-    def _drc_context(self, additions):
+    def _drc_context(self, additions, unions=None):
         """Collect the geometry whose rules can change when the route is merged."""
         if not additions.keys() <= self.rules.keys():
             # Device masks can reclassify geometry outside a routing halo.
@@ -1030,14 +1160,14 @@ class Physical:
                 width, space = self.tech.wide[k]
                 search = _windows(additions[k], max(halo, self._u(width + space)))
                 search.extend(b for other, boxes in corridors.items() if other != k for b in boxes)
-            before[k] = _near(self._raw[k], search)
+            before[k] = _near(self._raw[k], search, unions)
         extra = list(self.process.extra_drc_windows(before, additions, self._raw))
         if extra:
             # Also include distant cuts and masks on the same device. Keep
             # wide-metal searches and use the same context for both states.
             windows.extend(extra)
             for k in before:
-                before[k] = (before[k] + _near(self._raw[k], extra)).merged()
+                before[k] = (before[k] + _near(self._raw[k], extra, unions)).merged()
         if self._masks:
             # Maximum width is evaluated on the whole joined polygon. A pad
             # opening or capacitor mask can exempt metal far from this edge.
@@ -1046,11 +1176,11 @@ class Physical:
                 if not touched.is_empty():
                     windows.extend(_windows(touched))
             for k in self._masks:
-                before[k] = _near(self._raw[k], windows)
+                before[k] = _near(self._raw[k], windows, unions)
         # Resolve dependencies of newly found neighbors once. Do not
         # recursively expand through every device on a long connected net.
         for layer, boxes in self.process.classification_windows(before, additions).items():
-            before[layer] = (before[layer] + _near(self._raw[layer], boxes)).merged()
+            before[layer] = (before[layer] + _near(self._raw[layer], boxes, unions)).merged()
         return before
 
     def check(self, net, additions, drc=True, *, provisional=False, drawing=False):
@@ -1096,7 +1226,7 @@ class Physical:
             if not region.strange_polygon_check().is_empty():
                 return [Violation("INVALID", "Self-intersecting polygon", layer, region.bbox())], True
             box += region.bbox()
-            issues.extend(device_edit.faults(self.bodies, layer, region - self.layers[layer]) if drawing else
+            issues.extend(device_edit.adding(self, layer, region) if drawing else
                           self.process.routing_errors(layer, region, self.layers[layer]))
             for k, p, owners in self._touches(layer, region):
                 if owners == {net} or self.tolerates_shorts and net in owners:
@@ -1122,9 +1252,39 @@ class Physical:
         """New dimensions on whole nearby polygons, independent of net assignment."""
         return list(self.new_faults(additions))
 
-    def new_faults(self, additions):
+    @contextmanager
+    def alternatives(self, layer):
+        """A search on either side of a crossing often goes back to the previous neighbourhood."""
+        base = self.whole
+        outer, base._alternate = base._alternate, {frozenset((layer,)): None}
+        try:
+            yield
+        finally:
+            base._alternate = outer
+
+    def _surroundings(self, names, around):
+        """Only the original polygons and the rules independent of the drawing can be reused."""
+        kept = self._standing.get(names)
+        if kept is None:
+            return [around, {}, None]
+        if kept[0] == around:
+            return kept
+        alternate = self.whole._alternate
+        if alternate is not None and names in alternate:
+            earlier, alternate[names] = alternate[names], kept
+            if earlier is not None and earlier[0] == around:
+                return earlier
+        # A new neighbour need only retire parts that could have read
+        # it. Never take the old combined report into another context.
+        old, known, _ = kept
+        changed = {k for k in old.keys() | around.keys() if old.get(k) != around.get(k)}
+        same = {part: (seen, found) for part, (seen, found) in known.items()
+                if found is not None and seen.isdisjoint(changed)}
+        return [around, same, None]
+
+    def new_faults(self, additions, unions=None):
         """local_drc() one by one, for a caller that needs only the first."""
-        before = self._drc_context(additions)
+        before = self._drc_context(additions, unions)
         after = {**before, **{k: (before[k] + v).merged() for k, v in additions.items()}}
         device = not additions.keys() <= self.rules.keys()
 
@@ -1134,15 +1294,19 @@ class Physical:
                 yield from self.process.device_drc(r)
 
         # While a drawing grows, its surroundings are mostly the same as at the last motion.
-        names, around = frozenset(additions), [(k, list(r.each())) for k, r in before.items()]
-        kept = self._standing.get(names)
-        if kept is None or kept[0] != around:
-            kept = self._standing[names] = [around, {}, None]
+        names, around = frozenset(additions), {k: list(r.each()) for k, r in before.items()}
+        kept = self._standing[names] = self._surroundings(names, around)
+        emitted = [] if self.process.shapes and not names.isdisjoint(self.process.shape_layers) else None
         for fault in report(Reads(after, kept[1], names)):
             if kept[2] is None:  # Only now it matters what was wrong before.
                 kept[2] = frozenset(report(Reads(before, kept[1], names)))
             if fault not in kept[2]:
+                if emitted is not None:
+                    emitted.append(fault)
                 yield fault
+        if emitted is not None:
+            new = _excess(self.process.shape_drc(additions), self._shape_issues)
+            yield from _excess(new, emitted)
 
     def near(self, layers, region):
         """Whole polygons beside this drawing."""

@@ -13,27 +13,58 @@ import sys
 import pya
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from circuit_drawing import Drawing, editor, main, panel, placement, qt
+from circuit_drawing import BareNand, app, editor, main, panel, qt
 
 SPACE, WIDTH = 1400, 1800
 
 
-class PlainKeepout(Drawing):
-    example = "nand"
+class PlainKeepout(BareNand):
+    def setUp(self):
+        self.folder = self.folder / self._testMethodName
+        super().setUp()
+
+    def test_findings_after_failed_swap(self):
+        """Joining two pieces still leaves Y open. A failed Swap reads it before the dock does."""
+        wire = pya.Region([pya.Box(180000, -3000, 186000, 3000), pya.Box(183000, 9000, 197000, 11000)])
+        editor.put(self.top, "Y", {"M1": wire})
+        index = self.top.layout().layer(*editor.LAYERS["M1"])
+        self.top.shapes(index).insert(pya.Box(201000, 1000, 205000, 5000))
+        panel.refresh()
+        panel.buttons["Place"].click()
+        self.addCleanup(panel.placement.dialog.hide)
+        panel.show_findings()
+        self.addCleanup(panel.findings.dialog.hide)
+        self.zoom(176, -17, 218, 17)
+        row = next(i for i, v in enumerate(panel.listed) if v.rule == "OPEN" and "Y" in v.nets)
+        old = panel.listed[row]
+        self.tool("path", "M1", 2)
+        self.click(183, 0)
+        self.click(183, 10)
+        for event in (pya.QEvent.KeyPress, pya.QEvent.KeyRelease):
+            app.sendEvent(self.canvas, pya.QKeyEvent(event, int(qt.Key_Return), qt.NoModifier))
+        self.assertTrue(self.ed.dirty)
+        self.assertFalse(panel.placement.selection())
+        panel.placement.swap.click()
+        self.assertFalse(self.ed.dirty)
+        self.assertIn("UNCONNECTED", {v.rule for v in self.ed.notices})
+        current = self.ed.issues + self.ed.notices
+        self.assertEqual([(v.rule, v.nets) for v in panel.listed], [(v.rule, v.nets) for v in current])
+        self.assertNotEqual(old.box, current[row].box)
+        self.assertNotEqual(old.message, current[row].message)
+        # No click on Findings is needed. Publish the existing extraction exactly once.
+        base = self.ed.base
+        panel.tick()
+        self.assertEqual(panel.listed, current)
+        self.assertEqual(panel.issues.item(row).text, panel.fault_text(current[row]))
+        shown = panel.listed
+        panel.tick()
+        self.assertIs(self.ed.base, base)
+        self.assertIs(panel.listed, shown)
 
     def test_draw(self):
-        # The same pixels per µm whatever the dock leaves for the canvas.
-        half = self.view.viewport_width() * 120 / 984
-        self.zoom(50 - half, -60, 50 + half, 110)
-        self.place(M3=(0, 0), M2=(12, 0), M7=(0, 28), M1=(12, 28))
+        self.place_devices()
         self.index = self.top.layout().find_layer(*editor.LAYERS["M1"])
-        # The clicks that place the devices are rounded to a pixel, and a device takes the line of its neighbors (#373).
         # The owner had 5.4 µm between the metal.
-        y, s1 = self.metal()
-        unit, = (inst for _, name, inst in placement.entries(self.top, self.ed.project) if name == "M1")
-        unit.transform(pya.Trans(y.right + 5400 - s1.left, 0))
-        self.ed.refresh()
-        self.ready()
         self.y, self.s1 = self.metal()
         self.assertEqual((self.y.width(), self.s1.left - self.y.right), (2600, 5400))
         views = (-20, -18, 40, 52), (-8, 21, 16, 36)

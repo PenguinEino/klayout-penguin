@@ -46,13 +46,22 @@ def rank(tech, layer):
 def outline(state, cluster, drawn=None):
     """(layer, polygon) of one extracted component on its best rank, and on the layer in work."""
     net, tech = state._circuit.net_by_cluster_id(cluster), state.tech
+    if "landing_layers" not in state._cache:
+        layers = [[], [], [], []]
+        for k, region in state._conductors.items():
+            if not region.is_empty():
+                layers[rank(tech, k)].append(k)
+        state._cache["landing_layers"] = layers
     result = []
-    for level in range(4):
-        if result and drawn not in tech.routing:
-            break
-        for k in state._conductors:
-            if rank(tech, k) == level and (not result or k == drawn or rank(tech, result[0][0]) == level):
-                result += [(k, p) for p in state._ext.shapes_of_net(net, state._conductors[k], True).each_merged()]
+    for level in state._cache["landing_layers"]:
+        if result:
+            if drawn not in tech.routing:
+                break
+            if drawn not in level:
+                continue
+            level = (drawn,)
+        for k in level:
+            result.extend((k, p) for p in state._ext.shapes_of_net(net, state._conductors[k], True).each_merged())
     return result
 
 

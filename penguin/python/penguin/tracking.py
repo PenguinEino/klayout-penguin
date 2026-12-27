@@ -8,6 +8,18 @@ from . import alignment, dimension, landmarks, snap_pick
 from .snap_hold import Hold
 
 
+def changing(view):
+    """A temporary display can still be reversed, even between the two history checks."""
+    return view.is_transacting() or hasattr(view, "is_replaying") and view.is_replaying()
+
+
+def confirms(event):
+    ev, qt = pya.QEvent, pya.Qt
+    if event.type() in (ev.MouseButtonPress, ev.MouseButtonDblClick):
+        return event.button() != qt.MiddleButton
+    return event.type() == ev.KeyPress and event.key() in (int(qt.Key_Return), int(qt.Key_Enter))
+
+
 def identity(c):
     # Pya points/edges cannot be compared directly with None.
     site = c.origin if c.axis else None if c.kind == "Edge" else c.point
@@ -26,9 +38,16 @@ class Tracking(pya.QObject):
         self.canvas = self.pointer = self.pointer_view = None
         self.marks = []
         self.moving = None
+        self.shown = None
+        self.pending_display = None
+        self.syncing_display = False
+        self.display_timer = pya.QTimer()
+        self.display_timer.singleShot = True
+        self.display_timer.timeout += self.sync_visibility
+        self.at_click = None  # Refreshing a fixed point would start another segment.
         self.hold = Hold(self)
         self.reset()
-        panel.window.on_current_view_changed += self.reset
+        panel.window.on_current_view_changed += self._view_changed
         panel.snap.toggled += self.reset
         panel.protected.toggled += self.reset
         panel.mode.currentIndexChanged += self.reset
@@ -57,13 +76,25 @@ class Tracking(pya.QObject):
         self.cycled_point = self.site = None
         self.lines, self.held = {}, {}  # What holds the pointer now and what did up to this motion, by axis.
 
-    def follow(self, ed):
+    def _view_changed(self, *_):
+        self.at_click = self.hold.clicked = None
+        self.pending_display = self.shown = None
+        self.display_timer.stop()
+        self.reset()
+
+    def follow(self, ed, *, watch_display=True):
         """A native Move, Partial or new instance. N and T need a drawing."""
         self.reset()
         self.moving = ed
+        self.shown = (None, landmarks.displays(ed)) if watch_display else None
         self.arm()
 
     def unfollow(self):
+        # The native edit has ended. Another edit can start at exactly the same pixel.
+        self.hold.clicked = None
+        self.shown = None
+        self.pending_display = None
+        self.at_click = None
         if self.moving is not None:
             self.moving = None
             self.panel.keep.checked = True  # K counts for one gesture. Nothing shows its state.
@@ -89,6 +120,8 @@ class Tracking(pya.QObject):
         if not self.context:
             return
         ed, base, mode, _, layer = self.context
+        if not ed.view._destroyed() and changing(ed.view):
+            return  # A cancelled visibility change must not consume the current guide.
         if (ed != self.panel.ed or ed.view._destroyed() or ed.top._destroyed()
                 or ed.view != self.panel.window.current_view() or ed.dirty
                 or ed.base is not base or ed.view.mode_name() != mode):
@@ -132,7 +165,11 @@ class Tracking(pya.QObject):
             self.reset()
             self.released = held
             self.context = context
+            self.shown = None
             self.arm()
+        # A veto keeps the reference and context, but ends the preview.
+        if self.shown is None:
+            self.shown = layer, landmarks.displays(ed, layer)
 
     def motion(self, point):
         """What held the pointer before, as snap_pick wants it. The same place asks again after N or a refresh."""
@@ -178,6 +215,74 @@ class Tracking(pya.QObject):
         self.lines = dict(choice.sites)
         return choice.description + (" · Tracking" if self.reference else "")
 
+    def visibility_changed(self, view, *, hierarchy=False):
+        """A hidden or newly visible edge changes the choices even at a stationary pointer."""
+        if self.shown is None or not view or view._destroyed() or self.pointer_view != view:
+            return
+        # A hidden child changes the available shapes without changing the layers.
+        self.pending_display = view, hierarchy or bool(self.pending_display and self.pending_display[1])
+        # History and transaction callbacks can still be reversed. Never
+        # refresh from their temporary state, even under a nested event loop.
+        if hierarchy or self.hold.replaying or not hasattr(view, "is_replaying") or changing(view):
+            self.display_timer.start(0)
+        else:
+            self.sync_visibility()
+
+    def sync_visibility(self, *, before_input=False):
+        """Retry after the view has settled, or before a click arrives ahead of the timer."""
+        if (self.pending_display is None or self.hold.replaying or self.syncing_display
+                or self.display_timer.isActive() and not before_input):
+            return
+        self.syncing_display = True
+        try:
+            self._update_visibility(before_input)
+        finally:
+            self.syncing_display = False
+
+    def _update_visibility(self, before_input):
+        view, hierarchy = self.pending_display
+        ed = self.moving or self.panel.ed
+        if (not ed or view._destroyed() or ed.top._destroyed() or self.shown is None
+                or ed.view != view or view != self.pointer_view or view != self.panel.window.current_view()):
+            self.pending_display = None
+            return
+        if ed.internal or changing(view) or self.panel.refreshing_dirty:
+            return  # The dock tries again after the transaction and extraction.
+        hooks = self.panel.stock_preview
+        if ed.dirty:
+            if not before_input:
+                return
+            # A click or Return can beat the dock to a dirty layout. Use its
+            # ordinary extraction, including all report and history handling.
+            if ed is self.panel.ed and hooks._active(ed):
+                self.panel.refresh_dirty(ed)
+            if (ed.dirty or self.pending_display is None or self.shown is None
+                    or self.pending_display[0] != view or not hooks._active(ed) or changing(view)):
+                return
+            _, hierarchy = self.pending_display
+        self.pending_display = None
+        if not self.hold.applies() or self.moving and not hooks._active(ed):
+            return
+        layer, previous = self.shown
+        shown = landmarks.displays(ed, layer)
+        if not hierarchy and shown == previous:  # Colour, dimming or repeated notification.
+            return
+        self.shown = layer, shown
+        if self.at_click or self.released:
+            return
+        # A rollback also notifies the layer list. A passive guide can
+        # redraw before the first click, but sending a native motion would
+        # restart a rejected drawing without input from the user.
+        passive = self.moving is None and hooks.ed is None
+        if passive and not (hooks.guide_mode and hooks.start.inside):
+            return
+        self.check()
+        self.panel.clear_native_snap()
+        if passive:
+            hooks.hover(self.pointer, 0)
+        else:
+            self.refresh()
+
     def refresh(self):
         # Re-run the ordinary mouse path, including native angle constraints,
         # whole-shape preview and ownership checks. Never synthesize a click.
@@ -195,6 +300,22 @@ class Tracking(pya.QObject):
         self.hold.send(canvas, pya.QMouseEvent(
             pya.QEvent.MouseMove, pos, qt.NoButton, qt.NoButton, qt.NoModifier))
 
+    def click_site(self, event):
+        """A point of the canvas at this particular zoom and pan."""
+        view = self.panel.window.current_view()
+        if not view:
+            return None
+        p = event.pos()
+        return p.x, p.y, view.viewport_trans(), view.viewport_width(), self.canvas.width, self.canvas.height
+
+    def fixed_path(self, event=None):
+        """An extra move at a fixed vertex must not create a new segment."""
+        if self.at_click is None or self.moving is not None:
+            return False
+        hooks = self.panel.stock_preview
+        return (hooks._active(hooks.ed) and hooks.ed.view.mode_name() == "path"
+                and (event is None or self.at_click == self.click_site(event)))
+
     def eventFilter(self, obj, event):
         # No Python exception may cross the native Qt event dispatcher.
         try:
@@ -204,13 +325,21 @@ class Tracking(pya.QObject):
             self.panel.say(f"Snap keys unavailable · {exc}", True)
             import traceback
             traceback.print_exc()
-            return False
+            return self.pending_display is not None and confirms(event)
 
     def handle(self, obj, event):
         ev, qt = pya.QEvent, pya.Qt
         kind = event.type()
-        if obj == self.canvas and self.hold.handle(obj, event):
-            return True
+        if obj == self.canvas:
+            if not self.hold.replaying:
+                if self.pending_display and (confirms(event) or kind == ev.KeyPress and event.key() != int(qt.Key_Escape)):
+                    self.sync_visibility(before_input=True)
+                    if self.pending_display and confirms(event):
+                        return True  # A nested event cannot confirm a stale position.
+                if kind == ev.KeyPress and event.key() in (int(qt.Key_Backspace), int(qt.Key_Delete)):
+                    self.at_click = self.hold.clicked = None
+            if self.hold.handle(obj, event):
+                return True
         if self.moving is not None and obj == self.canvas:
             return self.release(event)
         if obj != self.canvas or not self.context:

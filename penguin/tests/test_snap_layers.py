@@ -315,6 +315,7 @@ class SnapLayers(unittest.TestCase):
     def test_box_scenes(self):
         """Each side rests where all rules hold, also while the other one is still on its way, and shows the distance."""
         away = 7.1, 7.3  # Beside each place and line of these scenes.
+        gate_start = (30, 0)
         for name, shapes, layer, start, rows in (
                 ("well around an active area", [self.PMOS], "WN", (-6.8, -7.2), (
                     (16.7, 12.8, 17, 13, "WN–AP 7 WN–AP 7"),
@@ -344,7 +345,7 @@ class SnapLayers(unittest.TestCase):
                 ("tap outside", [], "AP", (-9, -9), (
                     (-7.7, 0, -7.6, None, "1.4"),
                     (-5.5, 0, None, None, ""))),
-                ("active area over a gate", [(None, "GC", B(32000, -1000, 33000, 7000))], "AN", (30, 0), (
+                ("active area over a gate", [(None, "GC", B(32000, -1000, 33000, 7000))], "AN", gate_start, (
                     (33.7, 1.5, None, 1.4, "1.4"),  # An NMOS.
                     (31.5, 3.5, None, 3.6, "3.6"))),  # Not yet.
                 # A new active area has no gate, so it is a diode. AN.S1 alone would be 1.4.
@@ -352,7 +353,10 @@ class SnapLayers(unittest.TestCase):
                     (27.3, 1.7, 27.2, None, "2.8"),
                     (28.5, 1.7, None, None, "")))):
             with self.subTest(name):
-                self.start(shapes, layer, pya.DBox(-20, -20, 50, 35), rest={"GC.ANT", "GC.EN", "GA.CO"})
+                # Both heights over the gate are measured from the first click.
+                # Keep a logical pixel below one grid step there at either scale.
+                view = pya.DBox(24, -8, 44, 12) if start == gate_start else pya.DBox(-20, -20, 50, 35)
+                self.start(shapes, layer, view, rest={"GC.ANT", "GC.EN", "GA.CO"})
                 self.mode("box")
                 status = self.hover(*start)
                 if start == (-6.8, -7.2):
@@ -360,6 +364,8 @@ class SnapLayers(unittest.TestCase):
                     self.assertIn("(-7, -7) µm", status)
                 self.mouse(*start)
                 first, = hooks.area.points
+                if start == gate_start:
+                    self.assertEqual(first, P(30000, 0))
                 for x, y, right, top, seen in rows:
                     self.hover(start[0] + away[0], start[1] + away[1])
                     self.assertEqual(marks(), "", panel.status.text)

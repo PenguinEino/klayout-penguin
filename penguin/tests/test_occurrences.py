@@ -120,6 +120,28 @@ def nested_array():
     print("Simultaneous additions in nested array PASS")
 
 
+def repeated_anchors():
+    """A shared definition keeps separate net names, coordinates and duplicate tags in every copy."""
+    layout = pya.Layout()
+    root, row, cell = (layout.create_cell(name) for name in ("ROOT", "ROW", "UNIT"))
+    poses = (T(1, True, 0, 50000), T(3, False, 90000, 0))
+    for pose in poses:
+        root.insert(pya.CellInstArray(row.cell_index(), pose))
+    row.insert(pya.CellInstArray(cell.cell_index(), T(), pya.Vector(10000, 0), pya.Vector(), 2, 1))
+    for _ in range(2):
+        editor.put(cell, "A", {"M1": R(B(0, 0, 5000, 2000))})
+    expected = [(f"ROW[{i}]/UNIT[{j}]/A", pose * P(j * 10000, 0))
+                for i, pose in enumerate(poses) for j in range(2) for _ in range(2)]
+    assert [(a.net, a.point) for a in editor.anchors(root, None)] == expected
+    # The next extraction has to see changes made inside the shared definition.
+    editor.put(cell, "B", {"M1": R(B(0, 4000, 5000, 6000))})
+    added = [(a.net, a.point) for a in editor.anchors(root, None) if a.net.endswith("/B")]
+    assert added == [(f"ROW[{i}]/UNIT[{j}]/B", pose * P(j * 10000, 4000))
+                     for i, pose in enumerate(poses) for j in range(2)]
+    print("Array anchors · names, reflections, repeated tags and a fresh extraction PASS")
+
+
 with tempfile.TemporaryDirectory() as folder:
     check(folder)
 nested_array()
+repeated_anchors()

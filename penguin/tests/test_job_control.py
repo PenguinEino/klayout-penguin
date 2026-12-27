@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "xschem"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import channels
 import examples
+from verification_steps import launched
 
 dock = ui.panel
 win = dock.window
@@ -67,7 +68,7 @@ def exercise(root, unrelated):
     other = win.current_view_index
     with patch.object(verify.Job, "_start", controlled):
         dock.run_verify(root / "peer")
-    held = dock.job
+        held = launched(dock)
     held.started -= 65
     dock.check_job()
     assert "CurrentMirror · DRC + LVS · 01:" in dock.progress.text, dock.progress.text
@@ -82,7 +83,7 @@ def exercise(root, unrelated):
     active = win.current_view_index
     assert not dock.job and not stoppable() and not dock.can_restart
     dock.run_verify(root)
-    first = dock.job
+    first = launched(dock)
     assert len(first.processes) == 2 and first.process.poll() is None and "INV_X1 · DRC" in dock.progress.text
     dock.buttons["DRC"].click()
     pending(first)
@@ -91,13 +92,13 @@ def exercise(root, unrelated):
     print("DRC stopped, peer and unrelated process alive PASS", flush=True)
 
     dock.call(dock.restart_verify)
-    second = dock.job
+    second = launched(dock)
     os.killpg(second.processes[1].pid, signal.SIGSTOP)  # LVS outlives DRC.
     advance(second)
     assert "INV_X1 · LVS" in dock.progress.text and second.process.poll() is None
     dock.call(dock.restart_verify)
     pending(second)
-    late = dock.job
+    late = launched(dock)
     assert late.directory != second.directory and late.directory.parent == root
     advance(late)
     assert late.process.wait(timeout=90) == 0
@@ -108,7 +109,7 @@ def exercise(root, unrelated):
     print("LVS restart and late successful exit suppressed PASS", flush=True)
 
     dock.call(dock.restart_verify)
-    stale = dock.job
+    stale = launched(dock)
     dock.poll_verification(ed, late)
     assert dock.job is stale and not dock.report
     advance(stale)
@@ -130,7 +131,7 @@ def exercise(root, unrelated):
     next(iter(ed.top.shapes(metal).each())).set_property(81, "retry")
     dock.tick()
     dock.call(dock.restart_verify)
-    good = dock.job
+    good = launched(dock)
     assert good.layout_hash == verify.revision(ed.top) != stale.layout_hash
     advance(good)
     advance(good)
@@ -165,7 +166,7 @@ def exercise(root, unrelated):
     pending(held)
     assert "timed out" in dock.status.text and unrelated.poll() is None
     dock.call(dock.restart_verify)
-    background = dock.job
+    background = launched(dock)
     win.current_view_index = active
     dock.tick()
     assert dock.ed is ed and not dock.job and not stoppable()
@@ -189,7 +190,7 @@ def exercise(root, unrelated):
 
     with patch.object(verify.Job, "_start", controlled):
         dock.run_verify(root / "peer")
-    held = dock.job
+        held = launched(dock)
     win.current_view_index = active
     dock.tick()
     dock.restore.start(good.directory / "result.json")

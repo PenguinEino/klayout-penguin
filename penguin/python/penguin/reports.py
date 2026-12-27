@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Navigate official DRC markers and LVS cross-reference mismatches."""
 from collections import defaultdict
+from functools import cached_property
 from html import escape
 from pathlib import Path
 import traceback
@@ -54,7 +55,7 @@ def _occurrences(ed):
     return results
 
 
-def _uses(ed, name, limit=200):
+def _uses(ed, name):
     """Where a generated cell sits. The deck reports a fault inside it only once."""
     layout = ed.top.layout()
     cell = layout.cell(name)
@@ -63,7 +64,7 @@ def _uses(ed, name, limit=200):
     walk = pya.RecursiveInstanceIterator(layout, ed.top)
     walk.targets = [cell.cell_index()]
     found = []
-    while not walk.at_end() and len(found) < limit:
+    while not walk.at_end():
         path = [schematic.instance_name(step.inst()) for step in walk.path()]
         prefix = "/".join(filter(None, path))
         step = walk.current_inst_element()
@@ -92,7 +93,8 @@ def _geometry(value):
         yield value.path().polygon()
 
 
-def _owner(ed, rule, markers):
+def _owner(inspection, rule, markers):
+    ed = inspection.ed
     if getattr(ed, "dirty", False):
         return "", ""  # Failed refresh: the previous extraction is stale.
     layer = rule.split(".", 1)[0]
@@ -120,21 +122,29 @@ def _owner(ed, rule, markers):
         if isinstance(m, (pya.Box, pya.Edge)):
             return m.contains(point)
         return m.inside(point)
-    pins = [a.label for a in ed.base.anchors if a.layer == layer and a.net == net
-            and a.label != "wire" and any(includes(m, a.point) for m in markers)]
-    return net, pins[0] if len(pins) == 1 and pins[0] in schematic.terminal_map(ed.project) else ""
+    pins = [a.label for a in inspection.pins.get((layer, net), ()) if any(includes(m, a.point) for m in markers)]
+    return net, pins[0] if len(pins) == 1 and pins[0] in inspection.terminals else ""
 
 
-def _drc(ed, path, occurrences, used):
+def _drc(inspection, path, *, mask=False):
+    ed = inspection.ed
+    occurrences = {ed.top.name: [Occurrence("", pya.ICplxTrans(), {}, {})]} if mask else inspection.occurrences
     db = pya.ReportDatabase("DRC")
     db.load(path)
-    formulas = deck_rules.expressions(db, used)
-    generated = {}
+    formulas = deck_rules.expressions(db, inspection.report["input_sha256"])
+    categories, cells = {}, {}
     for number, item in enumerate(db.each_item()):
-        category = db.category_by_id(item.category_id())
-        rule, _, explanation = category.name().partition(":")
-        formula = formulas.get(deck_rules.key(category.name()), "")
-        cell = db.cell_by_id(item.cell_id()).name()
+        key, cell_id = item.category_id(), item.cell_id()
+        if key not in categories:
+            category = db.category_by_id(key)
+            name = category.name()
+            rule, _, explanation = name.partition(":")
+            categories[key] = rule, explanation.strip(), category.description, formulas.get(deck_rules.key(name), "")
+        rule, explanation, description, formula = categories[key]
+        if cell_id not in cells:
+            cell = db.cell_by_id(cell_id).name()
+            cells[cell_id] = cell, occurrences[cell] if cell in occurrences else _uses(ed, cell)
+        cell, uses = cells[cell_id]
         objects, extra, measure = [], [], None
         for value in item.each_value():
             objects.extend(_geometry(value))
@@ -143,21 +153,18 @@ def _drc(ed, path, occurrences, used):
                 extra.append(f"{measure:g} µm")
             elif value.is_string():
                 extra.append(value.string())
-        text = " · ".join(filter(None, [explanation.strip(), category.description, *extra]))
-        if cell not in occurrences and cell not in generated:
-            generated[cell] = _uses(ed, cell)
-        uses = occurrences.get(cell) or generated.get(cell)
+        text = " · ".join(filter(None, [explanation, description, *extra]))
         if not uses:
-            yield Finding(rule, text, cell, pya.Box(), text=explanation.strip(), measure=measure,
+            yield Finding(rule, text, cell, pya.Box(), text=explanation, measure=measure,
                           items=frozenset((number,)), formula=formula)
         for occ in uses:
             markers = tuple(occ.transform * obj.to_itype(ed.dbu) for obj in objects)
             box = pya.Box()
             for obj in markers:
                 box += obj if isinstance(obj, pya.Box) else obj.bbox()
-            net, terminal = _owner(ed, rule, markers)
+            net, terminal = ("", "") if mask else _owner(inspection, rule, markers)
             yield Finding(rule, text, occ.prefix + cell, box, net, terminal, markers=markers,
-                          text=explanation.strip(), measure=measure, items=frozenset((number,)), formula=formula)
+                          text=explanation, measure=measure, items=frozenset((number,)), formula=formula)
 
 
 def _name(item):
@@ -208,9 +215,7 @@ def _lvs_location(ed, db, kind, layout, ref, occ):
     return box, net, terminal, instance
 
 
-def _lvs(ed, path, occurrences):
-    db = pya.LayoutVsSchematic()
-    db.read(path)
+def _lvs(ed, db, occurrences):
     xref = db.xref()
     kinds = (("NET", xref.each_net_pair), ("PIN", xref.each_pin_pair),
              ("DEVICE", xref.each_device_pair), ("BLOCK", xref.each_subcircuit_pair))
@@ -293,10 +298,39 @@ def _missing_ports(ed, report):
         yield Finding("LVS.PORTS", detail, ed.top.name, box, terminal="port." + net)
 
 
-def findings(ed, report):
-    occurrences = _occurrences(ed)
+class _Inspection:
+    """One opening of Findings. The official rows and their explanations read the same database."""
+
+    def __init__(self, ed, report):
+        self.ed, self.report = ed, report
+
+    @cached_property
+    def occurrences(self):
+        return _occurrences(self.ed)
+
+    @cached_property
+    def pins(self):
+        pins = defaultdict(list)
+        for a in self.ed.base.anchors:
+            if a.label != "wire":
+                pins[a.layer, a.net].append(a)
+        return pins
+
+    @cached_property
+    def terminals(self):
+        return schematic.terminal_map(self.ed.project) if self.ed.project else {}
+
+    @cached_property
+    def database(self):
+        db = pya.LayoutVsSchematic()
+        db.read(self.report["lvs_report"])
+        return db
+
+
+def findings(ed, report, inspection=None):
+    inspection = inspection or _Inspection(ed, report)
     if report["drc_count"] is not None:  # None: DRC did not run.
-        yield from _drc(ed, report["drc_report"], occurrences, report["input_sha256"])
+        yield from _drc(inspection, report["drc_report"])
     if report["lvs_match"] is not False:  # None: LVS did not run.
         return
     # The sheet of a chip is no Penguin project, so its pins have no shapes to look up.
@@ -306,7 +340,7 @@ def findings(ed, report):
         if not ports:
             yield Finding("LVS.PORTS", report["port_error"], ed.top.name, pya.Box())
     else:
-        rows = list(_lvs(ed, report["lvs_report"], occurrences))
+        rows = list(_lvs(ed, inspection.database, inspection.occurrences))
         yield from rows
         if not rows and not ports:
             yield Finding("LVS", "No object mapping · inspect LVS list", ed.top.name, pya.Box())
@@ -315,28 +349,25 @@ def findings(ed, report):
 def mask_findings(ed, report):
     """The generated layers are flat and use the coordinates of the top cell."""
     where = say("製造用の層", "mask layers")
-    occurrences = {ed.top.name: [Occurrence("", pya.ICplxTrans(), {}, {})]}
-    for finding in _drc(ed, report["submission"]["mask_report"], occurrences, report["input_sha256"]):
-        yield finding._replace(where=f"{where} · {finding.where}", net="", terminal="")
+    for finding in _drc(_Inspection(ed, report), report["submission"]["mask_report"], mask=True):
+        yield finding._replace(where=f"{where} · {finding.where}")
 
 
 def _of_chip(report):
     return bool(report.get("submission", {}).get("schematic"))
 
 
-def _connections(ed, report, official):
+def _connections(ed, report, official, inspection):
     if _of_chip(report):
         return [explain_submission.chip_mismatch(ed.top.name, official, report)]
-    database = pya.LayoutVsSchematic()
-    database.read(report["lvs_report"])
-    found, reason = explain.connections(ed.top, ed.project, database, _occurrences(ed))
+    found, reason = explain.connections(ed.top, ed.project, inspection.database, inspection.occurrences)
     if not found:
         first = next((f.detail for f in official if f.code.startswith("LVS")), "")
         found = [explain.unknown(reason, first)]
     return found
 
 
-def problems(ed, report, official):
+def problems(ed, report, official, inspection=None):
     """What to repair, most fundamental first.
 
     The verdict stays official. A failure in here must not hide a violation.
@@ -344,7 +375,7 @@ def problems(ed, report, official):
     connections, rules = [], []
     if report["lvs_match"] is False:
         try:
-            connections = _connections(ed, report, official)
+            connections = _connections(ed, report, official, inspection or _Inspection(ed, report))
         except Exception as exc:
             traceback.print_exc()
             connections = [explain.unknown(str(exc), "")]
@@ -511,9 +542,9 @@ class _Table:
         self.tree.setVisible(any(lists))
 
     def _add(self, above, texts, index):
-        item = pya.QTreeWidgetItem(above) if above is not None else pya.QTreeWidgetItem(self.tree)
+        # The deck pads its lines. The tip shows them as they are.
+        item = pya.QTreeWidgetItem(above if above is not None else self.tree, [" ".join(t.split()) for t in texts])
         for k, text in enumerate(texts):
-            item.setText(k, " ".join(text.split()))  # The deck pads its lines. The tip shows them as they are.
             item.setToolTip(k, text)
         item.setData(0, int(pya.Qt.UserRole), index)
         return item
@@ -731,7 +762,8 @@ class Dialog:
         if self.report is None:
             return self._open_local()
         self._check()
-        self.drawn = list(findings(self.ed, self.report))
+        inspection = _Inspection(self.ed, self.report)
+        self.drawn = list(findings(self.ed, self.report, inspection))
         self.masks = list(mask_findings(self.ed, self.report)) if "submission" in self.report else []
         self.results = self.drawn + self.masks
         state = verify.signoff.summary(self.report)
@@ -741,9 +773,11 @@ class Dialog:
                 self.report["drc_count"], state)
         self.detail.text = (say("行を選ぶと、ここに詳しい内容が出ます。", "Select a finding to inspect it.") if self.results
                             else say("違反はありません。", "No reported violations."))
-        self.search.clear()
-        self.filter()
-        self._explain()
+        if self.search.text:
+            self.search.clear()  # Calls filter() through textChanged.
+        else:
+            self.filter()
+        self._explain(inspection)
         self.dialog.show()
         self.dialog.raise_()
 
@@ -769,8 +803,8 @@ class Dialog:
             others and say(f"回路図と違う素子 {others}", f"{others} devices unlike the schematic"),
             say("公式の DRC と LVS はまだです", "before the official DRC and LVS"))))
 
-    def _explain(self):
-        connections, rules = problems(self.ed, self.report, self.drawn)
+    def _explain(self, inspection):
+        connections, rules = problems(self.ed, self.report, self.drawn, inspection)
         extra = self.report.get("submission")
         basics = list(explain_submission.basics(extra)) if extra else []
         masks = _mask_problems(self.masks)
@@ -966,6 +1000,7 @@ class Dialog:
     def filter(self):
         self.items.clear()
         self.rows = []
+        query, labels = self.search.text.strip().casefold(), []
         for row in self.results:
             target = row.terminal or row.instance or row.net
             position = ""
@@ -973,9 +1008,10 @@ class Dialog:
                 center = row.box.center().to_dtype(self.ed.dbu)
                 position = f"({center.x:g}, {center.y:g}) µm"
             text = "   ".join(filter(None, [row.code, row.where, target, position, row.detail]))
-            if self.search.text.strip().casefold() in text.casefold():
+            if not query or query in text.casefold():
                 self.rows.append(row)
-                self.items.addItem(text)
+                labels.append(text)
+        self.items.addItems(labels)
         self.button.enabled = bool(self.rows)
         if self.rows:
             self.items.currentRow = 0

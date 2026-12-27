@@ -17,6 +17,7 @@ sys.path.insert(0, str(package / "xschem"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import channels
 import examples
+from verification_steps import launched
 
 
 def launch(root):
@@ -42,7 +43,7 @@ def launch(root):
         dock.window.current_view_index = index
         dock.tick()
         dock.run_verify(root)
-        for process in dock.job.processes:
+        for process in launched(dock).processes:
             os.kill(process.pid, signal.SIGSTOP)
     jobs = tuple(dock.jobs.values())
     assert len(jobs) == 2 and all(j.stage == 0 and [p.poll() for p in j.processes] == [None, None] for j in jobs)

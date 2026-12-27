@@ -96,7 +96,7 @@ protected:
   template <class Shape>
   void deliver_shape_to_hooks (const Shape &shape);
   template <class Shape>
-  db::DPoint constrain_shape (const char *tool, const db::DPoint &target, const Shape &shape);
+  db::DPoint constrain_shape (const char *tool, const db::DPoint &target, const Shape &shape, const db::DPoint *previous = 0);
   //  Asks before a click fixes the last point of this shape
   template <class Shape>
   bool veto_point (const char *tool, const Shape &shape);
@@ -118,6 +118,7 @@ private:
   combine_mode_type m_combine_mode;
   tl::weak_collection<edt::EditorHooks> m_editor_hooks;
   bool m_update_edit_layer_enabled;
+  bool m_shape_rolled_back = false;
 
   template <class Insert>
   bool veto_shapes (const std::vector<db::Shape> &removed, const Insert &insert);

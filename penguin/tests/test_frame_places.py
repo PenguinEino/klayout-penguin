@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from circuit_drawing import Drawing, main, panel, pya, qt
+from circuit_drawing import BareNand, main, panel, pya, qt
 import plain_circuits
 from penguin import open_edits, passing, placement
 
@@ -15,9 +15,7 @@ def area(box):
     return box.width() * box.height()
 
 
-class FramePlaces(Drawing):
-    example = "nand"
-
+class FramePlaces(BareNand):
     def setUp(self):
         type(self).folder = type(self).folder / self._testMethodName
         self.folder.mkdir()
@@ -25,11 +23,7 @@ class FramePlaces(Drawing):
 
     def drawn(self):
         """The NAND2 of test_draw_plain_nand, M7 on the left and M1 on the right."""
-        self.zoom(-70, -60, 170, 110)
-        self.place(M3=(0, 0), M2=(12, 0), M7=(0, 28), M1=(12, 28))
-        for name, x, y in (("A", -10, 9), ("B", 5, 9), ("Y", 20, 9), ("VDD", 4, 45), ("GND", -2, -10)):
-            self.move_port(name, x, y)
-        self.zoom(-20, -18, 40, 52)
+        self.place_with_ports()
         for low, high in (("M3.G", "M7.G"), ("M2.G", "M1.G")):
             a, b = self.at(low), self.at(high)
             self.box((a.x - .5, a.y + .6), (b.x + .5, b.y - .6), layer="GC")

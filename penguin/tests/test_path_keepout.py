@@ -123,6 +123,31 @@ class PathKeepout(unittest.TestCase):
         panel.tick()
         return red, path, refused or self.ed.guard.vetoed
 
+    def test_ring_without_snap(self):
+        """#562 A ring has the exact same hole and metal with Smart snap on or off."""
+        self.start("M2", [])
+        self.view.set_config("edit-grid", "0.05")
+        self.view.set_config("edit-path-ext-type", "square")
+        self.addCleanup(setattr, panel.snap, "checked", panel.snap.checked)
+        points = [(-8, -8), (10, -8), (10, 9), (-8, 9), (-8, -8)]
+        expected = [P(x * 1000, y * 1000) for x, y in points]
+        ring = R(pya.Path(expected, 3000, 1500, 1500)).merged()
+        for smart in (False, True):
+            with self.subTest(smart=smart):
+                panel.snap.checked = smart
+                self.mode("path")
+                for at in points:
+                    self.mouse(*at, click=False)
+                    self.mouse(*at)
+                self.assertEqual(hooks.area.points, expected)
+                self.assertFalse(hooks.faults)
+                self.key(qt.Key_Return)
+                self.assertTrue((self.shapes() ^ (self.old + ring)).is_empty(), panel.status.text)
+                wire, = [s for s in self.top.shapes(self.index).each() if s.bbox() != PAD]
+                self.assertEqual(wire.polygon.holes(), 1)
+                self.assertTrue(R(wire.polygon).strange_polygon_check().is_empty())
+                self.undo()
+
     def test_hit_rate(self):
         """Clicks in the area, at most one spacing and half a width deep, and a few pixels outside."""
         totals, self.took, drawn_all = Counter(), [], []
@@ -376,7 +401,7 @@ class PathKeepout(unittest.TestCase):
         self.assertFalse(self.red())
 
     def test_new_wire_forgets_the_last_one(self):
-        """A wire from the same point ends where the first one did, whatever the last one there has met (#554)."""
+        """A wire from the same point ends where the first one did, whatever the last one there has met (#554, #566)."""
         self.start("M1", [B(-1000, -40000, 3000, 40000)])
 
         def end(*way):
@@ -384,7 +409,6 @@ class PathKeepout(unittest.TestCase):
             self.mode("path")
             self.mouse(-17, 0)
             for p in way:
-                hooks.steer.result = None
                 self.mouse(*p, click=False)
             found = str(hooks.steer.result and hooks.steer.result.path)
             self.key(qt.Key_Escape)
@@ -427,7 +451,66 @@ class PathKeepout(unittest.TestCase):
         self.mouse(-17, 10)
         self.key(qt.Key_Return)
         gui.settle()
+        self.assertTrue((self.shapes() ^ (self.old | R(B(-18000, 0, -16000, 11000)))).is_empty())
+        # The dock publishes the issues on its timer, independently of the input events.
+        panel.tick()
+        self.assertFalse(self.ed.dirty)
         self.assertFalse(self.ed.issues, self.ed.issues)
+        self.assertFalse(panel.listed)
+
+    def test_old_finding_after_join(self):
+        """A click on the old OPEN A must not locate it, or OPEN B that takes over its row."""
+        for when in ("before", "settled", "between press and release", "editor only", "editor then tick"):
+            with self.subTest(refresh=when):
+                self.start("M1", [B(-17000, 9000, -3000, 11000)], net="A")
+                editor.put(self.top, "B", {"M1": R([B(3000, -3000, 7000, 1000), B(3000, 6000, 7000, 10000)])})
+                panel.refresh()
+                panel.show_findings()
+                self.addCleanup(panel.findings.dialog.hide)
+                gui.settle()
+                viewport = panel.issues.viewport
+                self.assertTrue(viewport.isVisible())
+                self.assertEqual([(v.rule, v.nets[0]) for v in panel.listed], [("OPEN", "A"), ("OPEN", "B")])
+
+                def click(refresh=False):
+                    center = panel.issues.visualItemRect(panel.issues.item(0)).center()
+                    pos = pya.QPointF(center.x, center.y)
+                    for event, held in ((pya.QEvent.MouseButtonPress, qt.LeftButton),
+                                        (pya.QEvent.MouseButtonRelease, qt.NoButton)):
+                        if refresh and event == pya.QEvent.MouseButtonRelease:
+                            panel.tick()
+                        app.sendEvent(viewport, pya.QMouseEvent(event, pos, qt.LeftButton, held, qt.NoModifier))
+
+                self.canvas.setFocus()
+                self.mode("path")
+                self.mouse(-17, 0)
+                self.mouse(-17, 10)
+                # Enter and the next click can arrive before the timer gets a turn.
+                for event in (pya.QEvent.KeyPress, pya.QEvent.KeyRelease):
+                    app.sendEvent(self.canvas, pya.QKeyEvent(event, int(qt.Key_Return), qt.NoModifier))
+                if when == "settled":
+                    self.assertTrue(self.ed.settle())
+                    self.assertFalse(self.ed.stale)
+                self.assertTrue(self.ed.dirty)
+                if when.startswith("editor"):
+                    self.ed.refresh()
+                    self.assertFalse(self.ed.dirty)
+                    self.assertEqual([v.nets[0] for v in self.ed.issues], ["B"])
+                    self.assertEqual([v.nets[0] for v in panel.listed], ["A", "B"])
+                box = self.view.box()
+                click(when in ("between press and release", "editor then tick"))
+                self.assertEqual(self.view.box(), box)
+                self.assertFalse(panel.focus)
+                panel.tick()
+                self.assertNotIn("OPEN", panel.status.text)
+                self.assertNotIn("OPEN", panel.notice.text)
+                self.assertEqual([(v.rule, v.nets[0]) for v in panel.listed], [("OPEN", "B")])
+                click()
+                self.assertNotEqual(self.view.box(), box)
+                self.assertTrue(panel.focus)
+                self.assertEqual(panel.net.currentText, "B")
+                self.assertIn("OPEN  B", panel.status.text)
+            self.doCleanups()
 
     def test_goes_on_from_beside_a_landmark(self):
         """A landmark 0.3 beside the line of the start does not end the wire in a tiny part at 45°. It could not turn there."""

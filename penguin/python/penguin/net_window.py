@@ -241,10 +241,13 @@ def trial(ed, changes):
     """
     base = ed.base
     process = base.process
+    layers = {key[0] for key in changes}
     if (ed.parent or ed.stale or ed.internal or base.witnesses or hasattr(base, "device_fault")
-            or not {key[0] for key in changes} <= process.local_layers):
+            or not layers <= process.local_layers or not layers.isdisjoint(process.shape_layers)):
+        # These parts contain merged masks, so only edits that leave all
+        # individual-shape checks unchanged can be decided here.
         return None
-    if ed.warned and not {key[0] for key in changes}.isdisjoint(process.device_layers):
+    if ed.warned and not layers.isdisjoint(process.device_layers):
         return None  # Only the complete trial knows which device changes are confirmed.
     try:
         areas, nets = _remaining(ed, changes)

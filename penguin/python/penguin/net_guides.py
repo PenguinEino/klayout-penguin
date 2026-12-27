@@ -66,7 +66,7 @@ class NetGuides:
         self.marks, self.line = [], []
         self.text = ""
         self.key = self.state = self.name = self.open = self.seen = None
-        self.connected = self.joined = self.ends = None
+        self.connected = self.joined = self.ends = self.tip = None
 
     def clear(self):
         self.panel.clear(self.marks)
@@ -75,7 +75,7 @@ class NetGuides:
             self.panel.emphasize()
         self.text = ""
         self.key = self.state = self.name = self.open = self.seen = None
-        self.connected = self.joined = self.ends = None
+        self.connected = self.joined = self.ends = self.tip = None
 
     def _state(self):
         ed, work = self.hooks.ed, self.hooks.work
@@ -123,7 +123,14 @@ class NetGuides:
         if self.joined is not None:
             self._paint()
 
+    def repaint_line(self):
+        if self.tip is None or not self.panel.lines_on.checked or self.state is not self._state():
+            self.panel.clear(self.line)
+        elif not self.line:
+            self._guide(self.tip)
+
     def _guide(self, tip):
+        self.tip = tip
         self.panel.clear(self.line)
         state, net = self.seen, self.seen.name or self.name
         name = " / ".join(sorted(state.names)) or net

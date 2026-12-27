@@ -55,9 +55,60 @@ struct PreparedEdit
   // prepared identity invalidates access even if another guard reuses its ID.
   std::map<tl::id_type, std::unique_ptr<const Layout>> copies;
   std::map<Manager::ident_t, tl::id_type> snapshots;
+
+  struct SavePoint {
+    tl::event<const Layout *> rolled_back;
+    bool saved = false;
+    std::unique_ptr<const Layout> copy;
+  };
+  std::map<tl::id_type, SavePoint> save_points;
+
+  void notify_rollback (bool complete)
+  {
+    auto points = std::move (save_points);
+    for (auto &entry : points) {
+      auto &point = entry.second;
+      auto before = copies.find (entry.first);
+      auto baseline = point.saved || before == copies.end () ? point.copy.get () : before->second.get ();
+      point.rolled_back (complete ? baseline : nullptr);
+    }
+  }
 };
 
 static thread_local std::map<Manager *, PreparedEdit> s_prepared;
+
+static std::unique_ptr<const Layout> detached_copy (const Layout &layout)
+{
+  // The copy constructor would attach to the live undo manager.
+  auto copy = std::make_unique<Layout> ();
+  *copy = layout;
+  return copy;
+}
+
+tl::event<const Layout *> *EditGuard::rollback_event (const Layout &layout, bool saved)
+{
+  auto m = layout.manager ();
+  auto edit = s_prepared.find (m);
+  if (edit == s_prepared.end () || history_applied_event (m) || (! saved && ! m->transacting ())) {
+    return nullptr;
+  }
+
+  auto &point = edit->second.save_points [tl::id_of (&layout)];
+  if (saved) {
+    // A save can affect just one of several layouts on this manager.
+    // A save from inside an inverse operation may see a partial result.
+    point.saved = true;
+    point.copy.reset ();
+    if (! m->replaying ()) {
+      try {
+        point.copy = detached_copy (layout);
+      } catch (...) {
+        // Keep the warning if the saved state cannot be established.
+      }
+    }
+  }
+  return &point.rolled_back;
+}
 
 void EditGuard::capture_layout (const Layout &layout)
 {
@@ -70,10 +121,7 @@ void EditGuard::capture_layout (const Layout &layout)
   const auto key = tl::id_of (&layout);
   auto &copy = it->second.copies [key];
   if (! copy) {
-    // The copy constructor would attach to the live undo manager.
-    auto detached = std::make_unique<Layout> ();
-    *detached = layout;
-    copy = std::move (detached);
+    copy = detached_copy (layout);
   }
   it->second.snapshots.emplace (id (), key);
 }
@@ -471,16 +519,24 @@ Manager::cancel ()
     if (m_current->first.begin () != m_current->first.end ()) {
       // Rollback is unconditional, even if validation lost its guard.
       m_replay = true;
+      bool complete = false;
       try {
         apply_operations (m_current->first, true);
+        complete = true;
       } catch (...) {
-        m_replay = false;
+        // A failed inverse must not restore a saved layout indicator.
+      }
+      auto edit = s_prepared.find (this);
+      if (edit != s_prepared.end ()) {
+        edit->second.notify_rollback (complete);
+      }
+      m_replay = false;
+      if (! complete) {
         s_prepared.erase (this);
         clear ();
         EditGuard::transaction_finished_event () (this);
         return;
       }
-      m_replay = false;
     }
 
     // Cancel only the pending transaction. A guarded edit rejected after
@@ -583,12 +639,24 @@ Manager::check_history (const std::vector<ident_t> &ids, bool before, bool undo)
 }
 
 // Separate pending notifications allow an observer to replay another manager.
-static thread_local std::map<Manager *, tl::event<bool>> s_history_results;
+struct HistoryEvents
+{
+  std::optional<tl::event<bool>> result;
+  tl::Event applied;
+};
+
+static thread_local std::map<Manager *, HistoryEvents> s_history_events;
 
 tl::event<bool> *EditGuard::history_result_event (Manager *manager)
 {
-  auto it = s_history_results.find (manager);
-  return it == s_history_results.end () ? nullptr : &it->second;
+  auto it = s_history_events.find (manager);
+  return it == s_history_events.end () || ! it->second.result ? nullptr : &*it->second.result;
+}
+
+tl::Event *EditGuard::history_applied_event (Manager *manager)
+{
+  auto it = s_history_events.find (manager);
+  return it == s_history_events.end () ? nullptr : &it->second.applied;
 }
 
 void
@@ -602,9 +670,10 @@ Manager::replay (bool undo)
 
   auto item = undo ? std::prev (m_current) : m_current;
   auto ids = guard_ids (this);
+  auto &events = s_history_events [this];
   if (! ids.empty ()) {
     s_prepared.emplace (this, ids);
-    s_history_results.emplace (this, tl::event<bool> ());
+    events.result.emplace ();
   }
   EditGuard::HistoryFinishers finish;
   bool retained = false;
@@ -629,14 +698,16 @@ Manager::replay (bool undo)
     // A failed inverse may have left partial changes. Keep the save warning.
     failed = true;
   }
-  if (! ids.empty ()) {
-    s_history_results.at (this) (retained || failed);
-    s_history_results.erase (this);
+  if (events.result) {
+    (*events.result) (retained || failed);
   }
+  auto completed = s_history_events.extract (this);
   m_replay = false;
   s_prepared.erase (this);
   if (failed) {
     clear ();
+  } else if (retained) {
+    completed.mapped ().applied ();
   }
   for (auto &notify : finish) {
     notify (retained || failed);

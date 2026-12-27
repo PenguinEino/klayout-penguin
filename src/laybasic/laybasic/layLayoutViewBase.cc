@@ -2455,14 +2455,15 @@ LayoutViewBase::signal_prop_ids_changed ()
 void
 LayoutViewBase::do_update_layer_sources ()
 {
-  //  inform the layer list observers that they need to recompute the property selectors
-  layer_list_changed_event (1);
-
   //  recompute the source 
   //  TODO: this is a side effect of this method - provide a special method for this purpose
   for (unsigned int i = 0; i < layer_lists (); ++i) {
     m_layer_properties_lists [i]->attach_view (this, i);
   }
+
+  // Observers use the resolved indices to decide which layers are on screen.
+  // A newly created layer may still have a negative index until attach_view.
+  layer_list_changed_event (1);
 
   //  schedule a redraw request - since the layer views might have changed, this is necessary
   redraw_later ();
@@ -4321,6 +4322,32 @@ LayoutViewBase::do_prop_changed ()
   update_content ();
 }
 
+static bool
+in_layer_focus (const lay::LayoutCanvas *canvas, const lay::LayerProperties &layer)
+{
+  const lay::ParsedLayerSource &source = layer.source (true /*real*/);
+  return canvas->layer_focus ().count (std::make_pair (source.layer (), source.datatype ())) > 0;
+}
+
+bool
+LayoutViewBase::is_layer_visible (const lay::LayerProperties &layer) const
+{
+  return layer.visible (true /*real*/) && (layer_focus () < 100 || in_layer_focus (mp_canvas, layer));
+}
+
+std::vector<int>
+LayoutViewBase::visible_layer_indices (unsigned int cv_index) const
+{
+  std::vector<int> result;
+  for (auto l = begin_layers (); ! l.at_end (); ++l) {
+    if (! l->has_children () && l->cellview_index () == int (cv_index) && l->valid (true) &&
+        l->layer_index () >= 0 && is_layer_visible (*l)) {
+      result.push_back (l->layer_index ());
+    }
+  }
+  return result;
+}
+
 void
 LayoutViewBase::set_view_ops ()
 {
@@ -4585,11 +4612,7 @@ LayoutViewBase::set_view_ops ()
 
       }
 
-      bool in_focus = true;
-      if (focus_percent > 0) {
-        const lay::ParsedLayerSource &source = l->source (true /*real*/);
-        in_focus = mp_canvas->layer_focus ().count (std::make_pair (source.layer (), source.datatype ())) > 0;
-      }
+      bool in_focus = focus_percent == 0 || in_layer_focus (mp_canvas, *l);
 
       if (l->visible (true /*real*/) && animate_visible && (in_focus || focus_percent < 100)) {
 
@@ -4908,6 +4931,12 @@ void
 LayoutViewBase::set_layer_focus (const std::set<std::pair<int, int> > &layers, unsigned int percent)
 {
   if (mp_canvas->set_layer_focus (layers, std::min (percent, 100u))) {
+    if (layer_focus () == 100) {
+      // Hover and repeated clicks may otherwise take a now invisible shape.
+      clear_transient_selection ();
+      clear_previous_selection ();
+      mp_canvas->layers_hidden_event ();
+    }
     //  only the composition of the layer bitmaps changes
     set_view_ops ();
   }
@@ -5825,8 +5854,11 @@ LayoutViewBase::try_cut_objects ()
     return false;
   }
 
-  db::Transaction trans (manager (), tl::to_string (tr ("Cut")));
-  lay::Editables::cut ();
+  //  A hover can supply the selection. If it did not, keep the Redo history.
+  if (lay::Editables::has_selection ()) {
+    db::Transaction trans (manager (), tl::to_string (tr ("Cut")));
+    lay::Editables::cut ();
+  }
   return true;
 }
 

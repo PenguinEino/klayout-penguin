@@ -172,7 +172,7 @@ class RouteVia(NamedTuple):
 
 class Cover(NamedTuple):
     """A mask that a drawing on some layer covers as a whole or stays away from. All distances in DBU."""
-    mask: str
+    mask: str        # A drawn one, or one of snap_mask.
     space: int       # The distance of what does not cover it.
     by: object       # How far a drawing that covers it reaches past it. None if nothing may.
     apart: bool      # The distance itself is not enough, unless other metal already keeps it.
@@ -188,6 +188,7 @@ class ProcessRules:
         self.dbu = physical.dbu
         self.tech = physical.tech
         self.pending = {}
+        self.shapes = None  # Only the full extraction has the individual layout records.
 
     def _u(self, um):
         return round(um / self.dbu)
@@ -260,6 +261,7 @@ class ProcessRules:
     split_masks = {}  # Drawn mask -> masks that divide it into conductors
     antenna_bridges = ()  # Layers that join nets for the antenna check only
     whole_masks = ()  # A rule that starts at one of their ends can describe the other
+    shape_layers = ()  # Changes here can also affect checks on the constituent polygons.
 
     def guard_masks(self):
         """Masks that wired_device_drc needs in addition to the touched nets."""
@@ -413,8 +415,32 @@ class ProcessRules:
     completion_rules = frozenset()
     body_layers = {}  # Conductors of a device body that the user draws, with their names.
 
+    def completion_identity(self, fault):
+        """An unfinished island that stays with a device when it moves."""
+        return None
+
+    def extended_completion(self, fault, current, previous):
+        """The matching marker on a longer, still unfinished wire before Undo."""
+        return None
+
+    def completion_step(self, fault, previous, *, undo):
+        """Did this edit add to that same island, or take such an addition back?"""
+        return False
+
     def text_inputs(self, top):
         """Immutable process evidence not represented by conductor polygons."""
+        return ()
+
+    def shape_inputs(self, top):
+        """Individual polygons needed in addition to the merged masks."""
+        return None
+
+    def shape_drc(self, additions=None):
+        """Checks whose search depends on the original partition into shapes."""
+        return ()
+
+    def repartitioned_drc(self, previous):
+        """Which edges would appear just from a new partition of the old masks?"""
         return ()
 
     def completion(self, physical, additions=None):
@@ -430,6 +456,10 @@ class ProcessRules:
 
     def reuse_checks(self, previous):
         """Optionally retain detached rule results, subject to an exact input check."""
+        pass
+
+    def preview_move(self, previous):
+        """Prepare checks on a detached device placement used only for the live preview."""
         pass
 
     def extra_drc_windows(self, local, additions, index):

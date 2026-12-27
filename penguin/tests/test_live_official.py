@@ -13,6 +13,7 @@ import random
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import live_official as live
@@ -116,25 +117,28 @@ class LiveOfficial(unittest.TestCase):
         ed, batch = self.start("inv"), live.Batch()
         work, clean, trials = live.Live(ed, "inv", batch, random.Random(0)), verify.revision(ed.top), []
         away = 40000
-        for points in (((0, 0), (0, 10000), (0, 2000)),
-                       ((0, 0), (20000, 0), (20000, 20000), (0, 20000), (0, 0)),
-                       ((0, 0), (20000, 0), (20000, 10000), (10000, 10000), (10000, -10000))):
-            with self.subTest(points=points):
-                raw = pya.Path([P(x + away, y) for x, y in points], 3000, 1500, 1500)
-                self.assertTrue(twisted.faults("M2", pya.Region(raw)))
-                trial = self.draw_path(work, "M2", 3000, *((x + away, y) for x, y in points))
-                self.assertFalse(trial.stage, trial.refusal)
-                index = ed.top.layout().find_layer(*editor.LAYERS["M2"])
-                drawn, = ed.top.shapes(index).each()
-                self.assertTrue((pya.Region(drawn.polygon) ^ pya.Region(raw).merged()).is_empty())
-                trials.append(trial)
-                work.undo(clean)
-        self.assertEqual(self.judged(batch, trials, "twisted"), [set()] * 3)
-        # Without the correction it is refused, and an edit that makes one gets a frame.
-        panel.snap.checked = False
-        self.addCleanup(setattr, panel.snap, "checked", True)
-        trial = self.draw_path(work, "M2", 3000, (away, 0), (away, 10000), (away, 2000))
+        self.addCleanup(setattr, panel.snap, "checked", panel.snap.checked)
+        for smart in (True, False):
+            panel.snap.checked = smart
+            for points in (((0, 0), (0, 10000), (0, 2000)),
+                           ((0, 0), (20000, 0), (20000, 20000), (0, 20000), (0, 0)),
+                           ((0, 0), (20000, 0), (20000, 10000), (10000, 10000), (10000, -10000))):
+                with self.subTest(points=points, smart=smart):
+                    raw = pya.Path([P(x + away, y) for x, y in points], 3000, 1500, 1500)
+                    self.assertTrue(twisted.faults("M2", pya.Region(raw)))
+                    trial = self.draw_path(work, "M2", 3000, *((x + away, y) for x, y in points))
+                    self.assertFalse(trial.stage, trial.refusal)
+                    index = ed.top.layout().find_layer(*editor.LAYERS["M2"])
+                    drawn, = ed.top.shapes(index).each()
+                    self.assertTrue((pya.Region(drawn.polygon) ^ pya.Region(raw).merged()).is_empty())
+                    trials.append(trial)
+                    work.undo(clean)
+        # A native client may still submit the raw Path. Its independent
+        # check must refuse it, and an edit that makes one gets a frame.
+        with patch.object(work.hooks, "path_polygon", return_value=pya.Polygon()):
+            trial = self.draw_path(work, "M2", 3000, (away, 0), (away, 10000), (away, 2000))
         self.assertEqual(trial.refusal.rule, "ERR02")
+        self.assertEqual(self.judged(batch, [*trials, trial], "twisted"), [set()] * 6 + [{"ERR02"}])
         ed.view.transaction("Move")
         ed.top.shapes(ed.top.layout().layer(*editor.LAYERS["M2"])).insert(
             pya.Path([P(away, 0), P(away, 10000), P(away, 2000)], 3000, 1500, 1500))

@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+from penguin import tech, tr1um
 from penguin.physical import Physical, pya
 from penguin.tr1um import LAYERS
 
@@ -25,6 +26,26 @@ class GateReuse(unittest.TestCase):
 
     def shapes(self, layer):
         return self.top.shapes(self.layout.layer(*LAYERS[layer]))
+
+    def test_classification_keeps_each_rules_inputs(self):
+        """Sharing the split must still register all the masks with each rule, including on a hit."""
+        for layer, box in (("AP", B(-2000, 2500, 5000, 4000)), ("AP", B(8000, 0, 11000, 5000)),
+                           ("AN", B(-1000, 0, 3000, 1500)), ("WN", B(-3000, 2000, 10000, 6000)),
+                           ("ESD", B(2000, 0, 8000, 8000)), ("CO", B(-900, 3000, -300, 3600))):
+            self.shapes(layer).insert(box)
+        state = Physical(self.top, [])
+        layers, known = state.layers, {}
+        regions = tech.Reads(layers, known, set())
+        diff = tr1um._Diffusions(regions)
+        for layer in ("AN", "AP"):
+            gated, other = diff.split(layer)
+            self.assertTrue((gated ^ layers[layer].interacting(layers["GC"])).is_empty())
+            self.assertTrue((other ^ layers[layer].not_interacting(layers["GC"])).is_empty())
+        diff.ordinary()  # No rule is collecting reads yet.
+        rules = state.process
+        for rule in (rules._gate_clearance, rules._special_contacts, rules._mos_contacts, rules._mos_tapeout):
+            list(rule(regions, diff))
+            self.assertLessEqual({"AN", "AP", "GC", "WN", "ESD"}, known[rule.__name__][0])
 
     def compare(self, before, hit):
         current = Physical(self.top, [])

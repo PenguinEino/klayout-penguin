@@ -15,6 +15,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve
 import channels
 import examples
 import private_copy
+import real_keys
 import test_stock_gui as gui
 
 P, B = pya.Point, pya.Box
@@ -275,7 +276,7 @@ class NativeChild(unittest.TestCase):
     def test_reversed_edit_cell(self):
         self.rotated(True, "x2", edit_cell=True)
 
-    def rotated(self, reverse, caller, edit_cell=False):
+    def prepare_rotated(self, reverse, caller, edit_cell=False):
         self.prepare("hierarchy")
         first = self.instances()["pg1:x1:block"]
         second = self.instances()["pg1:x2:block"]
@@ -298,6 +299,70 @@ class NativeChild(unittest.TestCase):
             self.pose = first.trans
             self.cv.descend([pya.InstElement(first)])
         self.canvas_setup("M1", B(80000, 88000, 120000, 112000))
+        return x, nets
+
+    def pending_parent_short(self, *, saved=False):
+        self.prepare_rotated(False, "x2")
+        if saved:
+            path = gui.results / (self._testMethodName + ".gds")
+            self.view.save_as(self.view.active_cellview_index, str(path), pya.SaveLayoutOptions())
+            self.assertFalse(self.view.is_dirty() or self.cv.is_dirty())
+        self.mode("box")
+        before = verify.revision(self.root.top)
+        panel.timer.stop()
+        self.addCleanup(panel.timer.start)
+        for point in (P(88000, 99000), P(112000, 101000)):
+            xy = (self.pose * point).to_dtype(self.root.dbu)
+            self.mouse(xy.x, xy.y)
+        self.assertTrue(self.root.guard.vetoed)
+        self.assertEqual(self.root.native_fault[1].nets, ("MID", "Y"))
+        self.assertTrue(self.root.rejected)
+        self.assertFalse(self.view.is_transacting() or panel.focus)
+        return before
+
+    def test_rejected_box_keeps_saved_layout(self):
+        """The other occurrence rejected the box. Only a later legal M1 box needs saving."""
+        before = self.pending_parent_short(saved=True)
+        self.assertFalse(self.view.is_dirty() or self.cv.is_dirty())
+        real_keys.press(gui.qt.Key_Escape)
+        panel.tick()
+        self.assertEqual(verify.revision(self.root.top), before)
+        self.assertFalse(self.view.is_dirty() or self.cv.is_dirty())
+        self.mode("box")
+        for point in (P(88000, 99000), P(97000, 101000)):
+            xy = (self.pose * point).to_dtype(self.root.dbu)
+            self.mouse(xy.x, xy.y)
+        self.assertFalse(self.root.guard.vetoed or self.view.is_transacting())
+        self.assertNotEqual(verify.revision(self.root.top), before)
+        self.assertTrue(self.view.is_dirty() and self.cv.is_dirty())
+        gui.window.cm_undo()
+        self.assertEqual(verify.revision(self.root.top), before)
+
+    def test_escape_after_parent_rollback(self):
+        """A box in x1 shorts x2. Escape cancels the drawing before the next dock tick."""
+        before = self.pending_parent_short()
+        real_keys.press(gui.qt.Key_Escape)
+        self.assertEqual(self.view.mode_name(), "select")
+        panel.tick()
+        self.assertFalse(panel.focus or self.root.native_fault or self.root.last_fault or self.root.rejected)
+        self.assertNotIn("Short: MID, Y", panel.status.text)
+        self.assertEqual(verify.revision(self.root.top), before)
+
+    def test_escape_keeps_new_native_warning(self):
+        """Replace just the pending notice in the child, leaving the root fault alone."""
+        before = self.pending_parent_short()
+        scope, fault = self.root.native_fault
+        other = fault._replace(message="Another contact", box=fault.box.moved(3000, 2200))
+        self.root.native_fault = scope, other
+        real_keys.press(gui.qt.Key_Escape)
+        panel.tick()
+        self.assertIn(other.message, panel.status.text)
+        marker, = panel.focus
+        self.assertEqual(marker.fault, other)
+        self.assertEqual(verify.revision(self.root.top), before)
+
+    def rotated(self, reverse, caller, edit_cell=False):
+        x, nets = self.prepare_rotated(reverse, caller, edit_cell)
         self.draw(P(88000, 99000), P(112000, 101000), "InverterChain/" + caller, nets,
                   B(x, 99000, x, 101000))
         if edit_cell:

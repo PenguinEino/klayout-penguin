@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from penguin.physical import Anchor, LAYERS, Physical, pya
+from penguin import meetings
 
 B, P = pya.Box, pya.Point
 
@@ -66,6 +67,40 @@ class GuardLocations(unittest.TestCase):
         self.add("V1", cut)
         fault, = self.shorts(before)
         self.assertEqual((fault.layer, fault.box), ("V1", cut))
+
+    def test_scattered_meetings(self):
+        """One short through distant landings. A bent shape spans two search boxes."""
+        via = self.layout.create_cell("CUT")
+        via.shapes(self.layout.layer(*LAYERS["V1"])).insert(B(-500, -500, 500, 500))
+        self.add("M2", B(-1000, -1000, 201000, 1000))
+        metal = self.cell.shapes(self.layout.layer(*LAYERS["M1"]))
+        positions = (0, 100000, 200000)
+        for x in positions:
+            self.cell.insert(pya.CellInstArray(via.cell_index(), pya.Trans(1, x == 100000, x, 0)))
+            for name, left, right in (("A", -2000, 2000), ("B", 1500, 4500)):
+                box = B(x + left, -1000, x + right, 1000)
+                shape = box
+                if not x and name == "B":
+                    shape = pya.Polygon([box.p1, P(4500, -1000), P(4500, 3000),
+                                         P(101000, 3000), P(101000, 4000), P(1500, 4000)])
+                metal.insert(shape).set_property(1, name)
+                self.anchors.append(Anchor(name, "M1", box.center()))
+        for x in range(110000, 195000, 3000):
+            metal.insert(B(x, -1000, x + 1000, 1000))
+        state = self.snapshot()
+        key = state._cluster("M1", P(0, 0))
+        self.assertEqual(state.probe("M1", P(100000, 0)), {"A", "B"})
+        seen = []
+
+        def tag(s):
+            name = s.property(1)
+            if name:
+                seen.append((name, s.bbox().left))
+            return name
+
+        places = meetings.find(self.cell, state, key, ("A", "B"), tag)
+        self.assertCountEqual(seen, [(name, x + dx) for x in positions for name, dx in (("A", -2000), ("B", 1500))])
+        self.assertEqual(places, [("M1", B(x + 1500, -1000, x + 2000, 1000)) for x in positions])
 
     def test_ignore_same_net_cut_in_multi_shape_edit(self):
         self.rails()

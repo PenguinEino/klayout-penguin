@@ -40,6 +40,48 @@ def _incomplete(polygon):
                             for p in points)
 
 
+def _repeated_tip(shown, actual, polygon):
+    """Compare two detached paths. Leave the native record alone."""
+    # Return at the last click may append exactly one copy of the tip.
+    # Compare the entire spine, width, extensions and cap style on a detached
+    # value, then also check the actual outline used by the native writer.
+    if shown[0] != "path" or actual[0] != "path":
+        return False
+    path = actual[1]
+    if path.num_points() < 3 or path.num_points() != shown[1].num_points() + 1:
+        return False
+    points = list(path.each_point())
+    if points[-1] != points[-2] or points[-2] == points[-3]:
+        return False
+    path.points = points[:-1]
+    return path == shown[1] and polygon == path.polygon()
+
+
+def _same_add(ed, layer, shown, shape):
+    """May this confirmed addition skip the preliminary replay?"""
+    actual = stock_candidate.shape_value(shape)
+    exact = shown == actual
+    if not exact and not _repeated_tip(shown, actual, shape.polygon):
+        return False
+    base = ed.base
+    if not base.matches(ed.top, editor.anchors(ed.top, None), identities=True):
+        return False
+    if exact:
+        return True
+    # Retain the detached replay for crossings, changes to devices and
+    # anything that could join two islands, including unnamed conductors.
+    region = pya.Region(shape.polygon)
+    if twisted.faults(layer, region) or base.unknown_labels or not base.off_devices(layer, region):
+        return False
+    hits = _path_contacts(base, layer, region)
+    if len(hits) > 1:
+        return False
+    for cluster, owners, *_ in hits:
+        if cluster is None or len(owners) > 1 or not base.off_device(cluster):
+            return False
+    return not _check(ed, base, layer, region)[0]
+
+
 def _check(ed, work, layer, region, *, trial=False):
     # Stock tools insert untagged shapes. The dock's selected net is NOT
     # stamped onto them. Only electrical contact can supply their ownership.
@@ -172,8 +214,13 @@ class Preview(pya.EditorHooks):
         self.answers = {}
         self._batch = self._final_batch = None
         self._veto = self._veto_marker = self._veto_notice = None
+        self._shape_checks = ()
+        self._pending_drawing = None
         self.refusals = 0
         panel.stock_preview = self
+        if not hasattr(self, "shape_cancelled"):
+            # Older overlays can only observe the QAction before Cancel.
+            panel.window.menu().action("edit_menu.cancel").on_triggered += self._cancel_drawing
         panel.window.on_current_view_changed += self._view_changed
         panel.timer.timeout += self._tick
         panel.mode.currentIndexChanged += self._mode_changed
@@ -227,8 +274,19 @@ class Preview(pya.EditorHooks):
         self.area.switch(on)
         self.band.repaint()
         self.guides_net.repaint()
+        if self.flight.lines and self._active(self.ed):
+            self._fly()
 
     def _snap_changed(self, *_):
+        # A click at the same pixel must not reuse an obsolete path and its marks.
+        self.walk.key = self.steer.key = None
+        # Move, Partial and Paste cache alignments across repeated queries
+        # at one position. Hiding a child doesn't change the layer list.
+        self._paste_snap.spacing.seen = None
+        if self.move is not None:
+            for spacing in (self.move.spacing, self.move.section):
+                if spacing is not None:
+                    spacing.seen = None
         self._clear_guides()
         self.panel.clear(self.ghosts)
         self.pending = self.snapped = None
@@ -356,6 +414,11 @@ class Preview(pya.EditorHooks):
                 if layer is None or mode == "path":
                     return
             self.guide_mode = mode
+            # The physical check still sees hidden metal. Do not redraw its
+            # centre or width as a first point on a hidden drawing layer.
+            from . import landmarks
+            if not landmarks.visible(ed.view, current):
+                return
             at, choice, choices = self._first_point(ed, mode, layer, point)
             kind = ""
             if choices is not None:
@@ -403,6 +466,8 @@ class Preview(pya.EditorHooks):
         self._erase()
 
     def _begin(self, cv, *, move=False, paste=False):
+        self.sync_cancel()
+        self._pending_drawing = None
         self.clear()
         self.panel.clear(self.via_marks)
         self.panel.passing.clear_frames()
@@ -459,6 +524,7 @@ class Preview(pya.EditorHooks):
         self.answers = {}
 
     def clear(self, *_):
+        self._shape_checks = ()
         self._clear_guides()
         if self.native:
             self.native = None
@@ -666,7 +732,9 @@ class Preview(pya.EditorHooks):
         raw = path.polygon()
         polygon, widths = raw, None
         # What does not fit the grid or the rules is refused as it is, and never replaced (#409).
-        if (path.width >= self.work.rules[self.layer].width and not _off_grid(path, pitch)
+        # Only changing the diagonal's geometry needs Smart snap. Folding
+        # identical metal into one outline is independent of the pointer.
+        if (self.panel.snap.checked and path.width >= self.work.rules[self.layer].width and not _off_grid(path, pitch)
                 and any(a.x != b.x and abs(a.x - b.x) == abs(a.y - b.y) for a, b in zip(points, points[1:]))
                 and any(p.x % pitch or p.y % pitch for p in raw.each_point_hull())):
             from . import path_grid
@@ -693,7 +761,7 @@ class Preview(pya.EditorHooks):
         ed = self.ed
         if self._active(ed):
             self.width.wire(ed, path)
-        if not self._active(ed) or not ed.snaps or not self.panel.snap.checked:
+        if not self._active(ed) or not ed.snaps:
             return pya.Polygon()
         try:
             self._prepare()
@@ -1153,6 +1221,20 @@ class Preview(pya.EditorHooks):
             self.panel.say(f"Native snap unavailable · {exc}", True)
         return pya.DVector()
 
+    def constrain_instance_move(self, instance, target, grid, view_trans):
+        """Snap before the native transformed callback can start a second layout trial."""
+        ed = self.ed
+        if (self.move is None or not self._active(ed) or view_trans != pya.CplxTrans(ed.dbu)
+                or not ed.snaps or not self.panel.snap.checked or self.tracking.released):
+            return pya.DVector()
+        try:
+            delta = self.move.place_instance(instance, target, grid)
+            if delta.x or delta.y:
+                self.aim = pya.DPoint(target.x, target.y)
+            return delta
+        except (RuntimeError, ValueError):
+            return pya.DVector()  # The regular preview checks and explains it.
+
     def begin_new_instances(self):
         self._erase()
 
@@ -1339,6 +1421,12 @@ class Preview(pya.EditorHooks):
         """Optional hook with the exact final Boolean results, including properties."""
         ed = self.ed
         try:
+            # Only this callback precedes delivery to the DB. Merely closing
+            # a drawing (e.g. switching tools) also calls end_create_shapes.
+            target = self.native.parent if self.native else ed
+            if target:
+                self._shape_checks = tuple((scope.guard, scope.guard.edit_number + 1)
+                                           for scope in (target, target.parent) if scope)
             if (not self._active(ed) or cv != ed.view.active_cellview()
                     or ed.view.is_transacting() or self.move is not None):
                 return False
@@ -1347,10 +1435,13 @@ class Preview(pya.EditorHooks):
             if (self.clean_add and not removed and len(added) == 1 and not added[0].prop_id
                     and not ed.dirty and not ed.parent and not ed.project and not ed.top.parent_cells()
                     and ed.view.get_config("combine-mode") in ("", "add")
-                    and self.clean_add == (ed.base, ed.mode, self.layer, stock_candidate.shape_value(added[0]))
-                    and ed.top.layout().find_layer(*ed.base.tech.layers[self.layer]) == layer_index
-                    and ed.base.matches(ed.top, editor.anchors(ed.top, None), identities=True)):
-                return False
+                    and self.clean_add[:3] == (ed.base, ed.mode, self.layer)
+                    and ed.top.layout().find_layer(*ed.base.tech.layers[self.layer]) == layer_index):
+                try:
+                    if _same_add(ed, self.layer, self.clean_add[3], added[0]):
+                        return False
+                except Exception:
+                    pass  # An uncertain match still gets the ordinary replay below.
             if ed.free and ed.view.get_config("combine-mode") not in ("", "add", "merge"):
                 return False  # Erase, mask and difference change what exists.
             from . import stock_draw
@@ -1367,7 +1458,53 @@ class Preview(pya.EditorHooks):
         # A rejected drawing goes on. Keep its released snap and reference.
         if self._veto is None:
             self.tracking.reset()
+            # A DB rollback closes the hooks even though KLayout keeps the
+            # drawing for a retry. Escape may beat the first dock update.
+            # Another hook can veto before delivery, then start an unrelated
+            # transaction in its end callback. Require the editor's result.
+            # A failed or disconnected check has no drawing fault to dismiss.
+            owner = editor.Guard.culprit
+            if (owner and owner.rejected and owner.last_fault is not None and owner.guard.vetoed
+                    and hasattr(self, "shape_rolled_back") and self.shape_rolled_back()
+                    and any(guard is owner.guard and guard.edit_number == n for guard, n in self._shape_checks)
+                    and not owner.view._destroyed()):
+                mode = owner.view.mode_name()
+                if mode in ("path", "box", "polygon"):
+                    self._pending_drawing = (weakref.ref(owner.guard), owner.guard.edit_number, mode,
+                                             owner.rejected, owner.last_fault, owner.native_fault)
+                    if hasattr(self, "shape_cancelled"):
+                        owner.guard.pending_cancel = weakref.WeakMethod(self.sync_cancel)
         self.end_edit()
+
+    def cancelled(self, mode):
+        # The explicit command has already returned to Select.
+        self.sync_cancel()
+        self._pending_drawing = None
+
+    def sync_cancel(self, guard=None):
+        """An earlier hook can publish a rejection before our callback runs."""
+        if (self._pending_drawing and hasattr(self, "shape_cancelled")
+                and (guard is None or self._pending_drawing[0]() is guard)):
+            self._cancel_drawing()
+
+    def _cancel_drawing(self):
+        """Dismiss only the still pending rejection of this drawing."""
+        if not self._pending_drawing:
+            return
+        source, number, mode, reason, fault, native = self._pending_drawing
+        guard = source()
+        ed = guard.owner if guard is not None and not guard._destroyed() else None
+        if ed and ed.guard is guard and not ed.view._destroyed():
+            if hasattr(self, "shape_cancelled"):
+                if not self.shape_cancelled(ed.view, mode):
+                    return
+            elif ed.view != self.panel.window.current_view() or ed.view.mode_name() != mode:
+                return
+            if (ed.guard.edit_number == number and ed.rejected is reason and ed.last_fault is fault
+                    and ed.native_fault is native):
+                ed.rejected = ""
+                ed.last_fault = ed.native_fault = None
+        self._pending_drawing = None
 
     def begin_edit(self, cellview):
         if not self._begin(cellview, move=True):
@@ -1376,7 +1513,10 @@ class Preview(pya.EditorHooks):
             from .stock_move import MoveSession
             self.move = MoveSession(self.ed)
             self.move.band = self.band
-            self.tracking.follow(self.ed)
+            # Copies already in the database need a click to close their
+            # transaction. They have no layer-based snap search: MoveSession
+            # uses only physical device placement until the copy is committed.
+            self.tracking.follow(self.ed, watch_display=not self.move.copies)
             self.ahead.ask(self._lift(self.move))
         except Exception as exc:
             self._show([], f"Move preview unavailable · {exc}")
@@ -1400,14 +1540,32 @@ class Preview(pya.EditorHooks):
             self.guide_mode = self.ed.view.mode_name()
             snap_marks.moved(self.ed, self.move, self.guides, native_snap.pitches(self.ed))
 
+    def repaint_flights(self):
+        """The dock replaced the stationary lines, possibly while Move is holding some of them."""
+        if not self._active(self.ed):
+            self.panel.clear(self.guides_net.line)
+            self.flight.clear()
+        elif self.move is None:
+            self.guides_net.repaint_line()
+        elif self.message and self.move.final and self.move.final[0] == self.move._context():
+            self._fly()
+        else:
+            self.flight.clear()
+
     def _fly(self):
+        previous = self.flight.text
         try:
             note = self.flight.update(self.ed, self.move)
         except Exception as exc:
             # The lines are only a guide. The checks above stay valid.
             self.flight.clear()
             note = f"Flight lines unavailable · {exc}"
-        if note:
+        # Assist can change at a stationary pointer. Replace only our remark
+        # in the current message, keeping any warning and the short text.
+        if previous and self.message and self.panel.status.text == self.message and " · " + previous in self.message:
+            self.message = self.message.replace(" · " + previous, " · " + note if note else "", 1)
+            self.panel.amend(self.message)
+        elif note:
             self.append(note)
 
     def _forward(self, method, *args):
@@ -1590,6 +1748,8 @@ class Preview(pya.EditorHooks):
             self._paste_timer.start(0)
 
     def _view_changed(self, *_):
+        self.sync_cancel()
+        self._pending_drawing = None
         if self._paste is not None and self._paste.ended:
             self._paste_timer.start(0)
 
@@ -1788,6 +1948,7 @@ class Preview(pya.EditorHooks):
         if ed.parent:
             ed.parent.guard.vetoed = parent_veto
         self._veto = blocked
+        self.tracking.at_click = None  # The point is still following the pointer.
         self.refusals += 1
         device_edit.warn(ed, blocked)
         return True

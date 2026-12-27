@@ -22,7 +22,8 @@ assert os.environ["QT_QPA_PLATFORM"] == "offscreen"
 window = pya.MainWindow.instance()
 file = out / f"{scene}-{tool}.gds"
 GRID = "0.05"
-UNIT = {"inverter": "M2", "nand": "M2", "shared": "M110", "chain": "M110"}[scene]
+UNIT = {"inverter": "M2", "nand": "M2", "hundred": "M55", "shared": "M110", "chain": "M110"}[scene]
+columns = 10 if scene == "hundred" else 20
 # KLayout keeps these for the application.
 for key, value in (("edit-grid", GRID), ("edit-connect-angle-mode", "ortho"), ("edit-move-angle-mode", "any"),
                    ("edit-path-width", "1.8")):
@@ -41,10 +42,10 @@ def sheet():
     if scene in ("inverter", "nand"):
         return examples.make(out / f"sch-{tool}-{os.getpid()}")["inv" if scene == "inverter" else "nand"]
     drawing = examples._Sheet({"IN": "ipin", "GND": "iopin"})
-    for i in range(200):
+    for i in range(10 * columns):
         before = "IN" if scene == "shared" or not i else f"N{i}"
-        drawing.nmos(260 * (i % 20), 200 * (i // 20), f"M{i + 1}", f"N{i + 1}", before, "GND")
-    return drawing.write(out / f"{scene}-{tool}-{os.getpid()}.sch")
+        drawing.nmos(260 * (i % columns), 200 * (i // columns), f"M{i + 1}", f"N{i + 1}", before, "GND")
+    return drawing.write(out / f"{scene}_{tool}.sch")
 
 
 def build():
@@ -66,13 +67,15 @@ def build():
         schematic.apply(top, project, plain=True)
         for uid, inst in schematic._instances(top, project).items():
             i = next(int(k[1:]) - 1 for k, v in units.items() if v == uid)
-            inst.dtrans = pya.DTrans(0, False, 12. * (i % 20), 24. * (i // 20))
+            inst.dtrans = pya.DTrans(0, False, 12. * (i % columns), 24. * (i // columns))
     options = pya.SaveLayoutOptions()
     options.write_context_info = False
     cv.layout().write(str(file), options)
     unit = schematic._instances(top, project)[units[UNIT]]
     (out / f"{scene}-{tool}.at").write_text(f"{unit.dtrans.disp.x} {unit.dtrans.disp.y}")
     panel.add_editor(view, top, project)
+    if os.environ.get("FRAME_DETAILS") == "1":
+        panel.details.checked = True
     return view, top, unit
 
 
@@ -180,7 +183,8 @@ def trace():
             image.save(str(out / "frame.bmp"))
             seen = hashlib.sha256((out / "frame.bmp").read_bytes()).hexdigest()[:16]
             place = hooks.steer.end() if tool == "path" else next(iter(hooks.move.final[1].values())).applied
-            print(i, seen, place, [(f.rule, str(f.box)) for f in hooks.faults], panel.status.text, file=stream)
+            links = hashlib.sha256(repr(sorted(hooks.flight.lines)).encode()).hexdigest()[:16] if tool == "device" else ""
+            print(i, seen, place, [(f.rule, str(f.box)) for f in hooks.faults], links, panel.status.text, file=stream)
         end()
 
 

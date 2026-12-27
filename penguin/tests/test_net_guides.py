@@ -211,6 +211,17 @@ class NetGuides(KeepDrawing):
         self.mouse(-6, 3, click=False)
         self.assertTrue(guides.marks)
         self.assertFalse(guides.line)
+        marks = self.look()
+        panel.buttons["Flight lines"].click()
+        gui.settle()
+        line, = guides.line
+        self.assertEqual(line.shape.p2, pya.DPoint(-9.9, 6.9))
+        self.assertEqual(self.look(), marks)
+        panel.buttons["Flight lines"].click()
+        gui.settle()
+        self.assertTrue(line._destroyed())
+        self.assertFalse(guides.line or panel.flights)
+        self.assertEqual(self.look(), marks)
 
     def test_modes(self):
         for mode in ("Notify", "Post Edit"):
