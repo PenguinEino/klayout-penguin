@@ -29,18 +29,29 @@ function Invoke-PenguinTest([string]$Name, [string]$Arguments) {
     if ($run.ExitCode) { throw "$Name exited with $($run.ExitCode)" }
 }
 
-try {
-    Write-Output "Testing $($zips[0].Name)"
-    Expand-Archive -LiteralPath $zips[0].FullName -DestinationPath $place
-    $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-    Get-ChildItem Env: | Where-Object Name -Match '^(PENGUIN_|KLAYOUT|PYTHON|RUBY|GEM_|PDK|QT_|HOMEDRIVE|HOMEPATH|HOMESHARE)' |
-        ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
-    $env:TEMP = $env:TMP = (New-Item -ItemType Directory "$place\一時 ファイル").FullName
-    $env:USERPROFILE = $env:HOME = (New-Item -ItemType Directory "$place\新規 利用者").FullName
+function Test-PenguinWindow([string]$Name, [string]$Root, [string]$TempDir, [string]$HomeDir, [switch]$DebugLogs) {
+    $top = Join-Path $Root 'KLayout Penguin'
+    $program = Join-Path $top 'KLayout Penguin.exe'
+    $env:TEMP = $env:TMP = (New-Item -ItemType Directory "$Root\$TempDir").FullName
+    $env:USERPROFILE = $env:HOME = (New-Item -ItemType Directory "$Root\$HomeDir").FullName
     $env:APPDATA = (New-Item -ItemType Directory "$env:USERPROFILE\AppData\Roaming").FullName
     $env:LOCALAPPDATA = (New-Item -ItemType Directory "$env:USERPROFILE\AppData\Local").FullName
-    # As with a double click, with no arguments, and the native Windows platform plugin.
-    $window = Start-Process -FilePath $program -WorkingDirectory $top -PassThru
+    $options = @{}
+    if ($DebugLogs) {
+        $env:QT_DEBUG_PLUGINS = '1'
+        $env:QT_FORCE_STDERR_LOGGING = '1'
+        $options.ArgumentList = "-k ..\$Name-klayout.log -d 21"
+    }
+    $status = "$results\$Name-status.log"
+    try {
+        $window = Start-Process -FilePath $program -WorkingDirectory $top -PassThru @options `
+            -RedirectStandardOutput "$Root\$Name.log" -RedirectStandardError "$Root\$Name-errors.log"
+    } catch {
+        "Start failed: $($_.Exception.GetType().Name) ($($_.Exception.NativeErrorCode))" | Set-Content -LiteralPath $status
+        throw
+    }
+    $passed = $false
+    $title = ''
     try {
         $end = (Get-Date).AddSeconds(90)
         # In PowerShell even [IntPtr]::Zero converts to $true.
@@ -49,6 +60,7 @@ try {
             $window.Refresh()
         }
         if ($window.HasExited -or $window.MainWindowHandle -eq [IntPtr]::Zero) { throw 'No main window' }
+        $title = $window.MainWindowTitle
         Start-Sleep 5
         $window.Refresh()
         if ($window.HasExited -or $window.MainWindowHandle -eq [IntPtr]::Zero -or !$window.Responding) {
@@ -59,8 +71,55 @@ try {
         foreach ($pattern in 'plugins\platforms\qwindows.dll', 'libpython3.*.dll', 'x64-ucrt-ruby*.dll') {
             if (!($modules -like "$top\$pattern")) { throw "Not loaded from the ZIP: $pattern" }
         }
+        $passed = $true
     } finally {
-        if (!$window.HasExited) { $window.Kill($true); $window.WaitForExit() }
+        $stopped = !$window.HasExited
+        if ($stopped) {
+            $title = $window.MainWindowTitle
+            $window.Kill($true)
+        }
+        # Wait for redirected streams even after an early exit.
+        $window.WaitForExit()
+        "Passed: $passed; stopped by test: $stopped; title: $title" | Set-Content -LiteralPath $status
+        'Exit: {0} (0x{0:X8})' -f $window.ExitCode | Add-Content -LiteralPath $status
+        foreach ($file in "$Name.log", "$Name-errors.log", "$Name-klayout.log") {
+            $path = Join-Path $Root $file
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+                $text = [IO.File]::ReadAllText($path)
+                $text.Replace($Root, '<test>').Replace($Root.Replace('\', '/'), '<test>') |
+                    Set-Content -NoNewline -LiteralPath (Join-Path $results $file)
+            }
+        }
+        Get-Content -LiteralPath $status
+    }
+}
+
+try {
+    Write-Output "Testing $($zips[0].Name)"
+    Expand-Archive -LiteralPath $zips[0].FullName -DestinationPath $place
+    $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+    Get-ChildItem Env: | Where-Object Name -Match '^(PENGUIN_|KLAYOUT|PYTHON|RUBY|GEM_|PDK|QT_|HOMEDRIVE|HOMEPATH|HOMESHARE)' |
+        ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
+    # As with a double click, with no arguments, and the native Windows platform plugin.
+    try {
+        Test-PenguinWindow launch $place '一時 ファイル' '新規 利用者'
+    } catch {
+        # Compare fresh profiles with and without Japanese paths. Neither retry can pass the test.
+        try { Test-PenguinWindow launch-qt $place '一時 診断' '診断 利用者' -DebugLogs } catch { Write-Warning $_ }
+        try {
+            $base = Split-Path $place
+            if ($base -cmatch '[^\x00-\x7F]') { $base = Split-Path $Out }
+            if ($base -cmatch '[^\x00-\x7F]') { throw 'No ASCII test directory available' }
+            $ascii = Join-Path $base ([IO.Path]::GetRandomFileName())
+            New-Item -ItemType Directory $ascii | Out-Null
+            try {
+                Expand-Archive -LiteralPath $zips[0].FullName -DestinationPath $ascii
+                Test-PenguinWindow launch-ascii $ascii temp profile -DebugLogs
+            } finally {
+                Remove-Item -LiteralPath $ascii -Recurse -Force
+            }
+        } catch { Write-Warning $_ }
+        throw
     }
 
     # Start afresh, with deliberately wrong settings for other installations.
