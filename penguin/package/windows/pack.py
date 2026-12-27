@@ -124,13 +124,17 @@ class Package:
         copy(source)
 
     def libraries(self):
-        """Bring every DLL that something here needs. Windows looks for all of them beside the program."""
+        """Bring missing runtime DLLs beside the executable."""
         there = {path.name.lower(): path for path in (self.msys / "ucrt64/bin").glob("*.dll")}
         have = {path.name.lower() for path in self.programs if path.parent == Path(".")}
+        # ApplicationBase::init_app loads db_plugins with LoadLibraryW before loading lay_plugins.
+        db_plugins = {path.name.lower() for path in self.programs if path.parent == Path("db_plugins")}
         queue = list(self.programs)
         while queue:
             path = queue.pop()
             for name in map(str.lower, imported(self.top / path)):
+                if path.parent == Path("lay_plugins") and name in db_plugins:
+                    continue
                 if name in have or name.startswith(("api-ms-win-", "ext-ms-win-")) or name == "winspool.drv" \
                         or name.removesuffix(".dll") in SYSTEM:
                     continue

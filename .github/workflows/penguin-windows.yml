@@ -77,12 +77,26 @@ jobs:
           path: ccache
           key: windows-ccache-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
 
+      # Stage logs under the workspace. The ZIP test moves the build tree out of the way.
+      - &collect-logs
+        name: Collect build logs
+        if: failure()
+        shell: pwsh
+        run: |
+          foreach ($tree in 'penguin', 'penguin-away') {
+            $build = "D:\$tree\build"
+            if (Test-Path $build -PathType Container) {
+              New-Item -ItemType Directory -Force "diagnostics\$tree" | Out-Null
+              Get-ChildItem $build -File -Filter '*.log' | Copy-Item -Destination "diagnostics\$tree"
+            }
+          }
+
       - name: Keep compiler diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: compiler-${{ matrix.part }}-${{ github.run_attempt }}
-          path: D:/penguin/build/*.log
+          path: diagnostics/*/*.log
           retention-days: 7
           if-no-files-found: ignore
 
@@ -221,14 +235,14 @@ jobs:
           if ((Get-FileHash $zip[0].FullName -Algorithm SHA256).Hash -ne $hash) { throw 'ZIP changed during testing' }
           "$hash  $($zip[0].Name)" | Tee-Object results\SHA256SUMS >> $env:GITHUB_STEP_SUMMARY
 
+      - *collect-logs
+
       - name: Keep build diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-${{ github.run_attempt }}
-          path: |
-            D:/penguin/build/*.log
-            D:/penguin-away/build/*.log
+          path: diagnostics/*/*.log
           retention-days: 7
           if-no-files-found: ignore
 
