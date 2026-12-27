@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Synthetic wiring only. No PCells, physical input or foundry signoff."""
+"""Synthetic wiring only. No foundry PCells, physical input or foundry signoff."""
 from dataclasses import replace
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import pya
-from penguin import editor, schematic, stock_draw, streams, tech, ui, verify
+from penguin import click_choice, connected, editor, native_via, overlap, schematic, stock_draw, streams, tech, ui, verify
 
 sys.path.insert(0, str(Path(__file__).parent))
 import draw
@@ -221,6 +222,104 @@ class DesignTechnology(unittest.TestCase):
         window.cm_undo()
         self.assertIsNone(self.top.property("older"))
         dock.tick()
+
+    def test_overlap_uses_displayed_process(self):
+        # Equal areas. A cut would win even when lo is current.
+        square = B(-400, -400, 400, 400)
+        editor.put(self.top, "A", {"lo": R(square)})
+        lo = self.layout.layer(*STACK.layers["lo"])
+        others = (self.layout.layer(19, 0), self.layout.layer(*STACK.labels["lo"]),
+                  self.layout.layer(pya.LayerInfo(90, 0, "lo")))
+        for layer in others:
+            self.top.shapes(layer).insert(square)
+        view, point = window.current_view(), pya.DPoint()
+        view.add_missing_layers()
+        view.max_hier()
+        view.zoom_box(pya.DBox(-4, -4, 4, 4))
+
+        def check(ed, net):
+            node = view.begin_layers()
+            while not node.at_end() and node.current().layer_index() != lo:
+                node.next()
+            self.assertFalse(node.at_end())
+            view.current_layer = node
+            rows = overlap.candidates(view, point, ed)
+            expected = {layer: (overlap.SHAPE, "") for layer in others}
+            expected[lo] = overlap.WIRE, net
+            self.assertEqual({r.path.layer: (r.kind, r.net) for r in rows}, expected)
+            chosen = click_choice.guess(view, point, rows, overlap.pixel(view))
+            self.assertEqual([r.path.layer for r in chosen], [lo])
+
+        check(None, "")
+        ed = self.attach()
+        check(ed, "A")
+        ed.dirty = True
+        check(ed, "")
+
+    def test_overlap_uses_contact_in_child(self):
+        child = self.layout.create_cell("CHILD")
+        inst = self.top.insert(pya.CellInstArray(child.cell_index(), pya.Trans()))
+        box = B(-400, -400, 400, 400)
+        editor.put(child, "A", {"lo": R(box), "a": R(box)})
+        ed = self.attach()
+        ed.view.active_cellview().descend([pya.InstElement(inst)])
+        ed.view.max_hier()
+        point = pya.DPoint()
+        rows = overlap.candidates(ed.view, point, ed)
+        self.assertEqual([(r.kind, r.net) for r in rows], [(overlap.WIRE, ""), (overlap.CUT, "")])
+        chosen = click_choice.guess(ed.view, point, rows, overlap.pixel(ed.view))
+        self.assertEqual([r.kind for r in chosen], [overlap.CUT])
+
+    def test_overlap_unknown_and_conflicting_process(self):
+        for pair in (STACK.layers["a"], (19, 0)):
+            self.top.shapes(self.layout.layer(*pair)).insert(B(-400, -400, 400, 400))
+        view = window.current_view()
+        view.add_missing_layers()
+        view.max_hier()
+        view.zoom_box(pya.DBox(-4, -4, 4, 4))
+        for name in ("missing-PDK", STACK.name):
+            self.layout.technology_name = name
+            if name == STACK.name:
+                self.layout.add_meta_info(pya.LayoutMetaInfo(tech.PDK_METADATA, "TR-1um"))
+            rows = overlap.candidates(view, pya.DPoint())
+            self.assertEqual([r.kind for r in rows], [overlap.SHAPE, overlap.SHAPE])
+
+    def test_registered_vias(self):
+        self.assertIs(tech.registered()[0], editor.PROCESS)
+        self.assertIn(STACK, tech.registered())
+        native_via.install()
+        library = pya.Library.library_by_name("Penguin " + STACK.name, STACK.name)
+        self.assertEqual(set(library.layout().pcell_names()), {"first", "second"})
+        for name, layers in STACK.transitions.items():
+            via, = library.layout().pcell_declaration(name).via_types()
+            self.assertEqual([(v.layer, v.datatype) for v in (via.bottom, via.cut, via.top)],
+                             [STACK.layers[k] for k in layers])
+
+    def test_cut_metals(self):
+        self.assertEqual(STACK.cut_metals, {"a": {"lo", "mid"}, "b": {"mid", "hi"}})
+        # Only the landing and the extraction together identify a contact.
+        contact = replace(STACK, via_names=(), landings={"contact": STACK.landings["first"]},
+                          connections=(("a", "lo"), ("a", "hi"), ("b", "mid")))
+        self.assertEqual(contact.cut_metals, {"a": {"lo"}})
+        self.assertEqual(contact.transitions, {})
+
+    def test_connected_wires_follow_process_rules(self):
+        class DeviceRules(tech.ProcessRules):
+            def wire_exclusions(self):
+                return {"a": self.layers["hi"]}
+
+        # The same stack can be ordinary wiring or have a device contact at its bottom.
+        stack = editor.snapshot(self.top, None)
+        for layer in ("lo", "hi"):
+            editor.put(self.top, "A", stack.via(P(), layer))
+        seed = next(self.top.shapes(self.layout.layer(*STACK.layers["lo"])).each())
+        for process, route, net in ((STACK, set(STACK.layers), set(STACK.layers)),
+                                    (replace(STACK, rules_type=DeviceRules), {"lo"}, set(STACK.layers) - {"a"})):
+            base = editor.Physical(self.top, editor.anchors(self.top, None), process)
+            wires = connected.Wires(SimpleNamespace(top=self.top, base=base))
+            for stage, expected in ((connected.ROUTE, route), (connected.NET, net)):
+                found = wires.expand([("lo", seed)], stage)
+                self.assertEqual({k for k, _ in found.values()}, expected)
 
     def test_bind(self):
         for layer in STACK.layers:

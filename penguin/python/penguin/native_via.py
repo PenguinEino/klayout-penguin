@@ -9,7 +9,7 @@ import re
 from types import SimpleNamespace
 
 from .physical import Rule
-from .tech import _adapters, pya
+from .tech import pya, registered
 
 _libraries = {}
 # Called with (technology, name). Returns the cuts per side for the next via.
@@ -114,6 +114,5 @@ def ensure(tech):
 
 
 def install():
-    from .tr1um import TR1UM
-    for tech in (TR1UM, *_adapters.values()):
+    for tech in registered():
         ensure(tech)

@@ -125,11 +125,11 @@ def _remaining(ed, changes):
 def _bridges(base):
     """Clusters that the antenna check joins through a resistor."""
     result = []
-    for layer in base.process.antenna_bridges:
+    for layer, contact in base.process.antenna_bridges:
         for poly in base.layers[layer].each():
             piece = pya.Region(poly)
-            cuts = _near(base._index["CO"], [poly.bbox()]).interacting(piece)
-            result.append((layer, poly, {base._cluster("CO", p.point_hull(0)) for p in cuts.each()}))
+            cuts = _near(base._index[contact], [poly.bbox()]).interacting(piece)
+            result.append((layer, poly, {base._cluster(contact, p.point_hull(0)) for p in cuts.each()}))
     return result
 
 

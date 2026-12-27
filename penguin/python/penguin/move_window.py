@@ -1,28 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Bound a stock edit trial to an electrically isolated TR-1um metal neighborhood."""
+"""Bound a stock edit trial to an electrically isolated metal neighborhood."""
 from collections import Counter
 
 from . import editor
 from .tech import pya
-from .tr1um import TR1UM
-
-
-def _tr1um_isolated(base, layer, window):
-    """Certify the only TR-1um layers with purely local metal connectivity."""
-    if base.tech is not TR1UM or layer not in ("M1", "M2"):
-        return False
-    # A closed SCRB ring adds a cross-boundary 5 µm spacing check.
-    # A detached local trial omits both the ring and distant exterior metal.
-    if base.process._die is not None:
-        return False
-    # Neither layer has a global connection. V1 and CO are the only possible
-    # cross-layer paths. A distant pad opening or pad cut can also
-    # constrain metal even when the ordinary routing halo is clear.
-    for name in ("V1", "CO", "AC", "PTECT", "PO"):
-        search = base.process.pad_window(window) if name in ("PO", "V1") else window
-        if next(base._raw[name].each_touching(search), None) is not None:
-            return False
-    return True
 
 
 def _neighborhood(shapes, bounds, margin):
@@ -80,10 +61,9 @@ def isolate_addition(ed, layer, new, others=()):
 def _isolate(ed, layer, new, original, others=()):
     """Return a detached local trial, or None when independence is unproven.
 
-    M1/M2 have no global connection. Outside the closed neighborhood the
-    only shared effect of equal net names can be OPEN, which violations_since
-    ignores. Cuts, inherited conductors, pad exceptions and device geometry
-    that could change this argument must go through the full check.
+    The process must rule out distant effects except OPEN from shared net
+    names, which violations_since ignores. Check inherited conductors and
+    anchors here before trusting the detached trial.
     """
     if (ed.stale or ed.internal or ed.parent or ed.view.is_transacting()
             or ed.top.layout().dbu != ed.base.dbu):
@@ -114,12 +94,14 @@ def _isolate(ed, layer, new, original, others=()):
     if result is None:
         return None
     window, pieces = result
-    if not _tr1um_isolated(base, layer, window) or next(top.each_touching_inst(window), None) is not None:
+    if (not base.process.isolated_metal(layer, window, base._raw)
+            or next(top.each_touching_inst(window), None) is not None):
         return None
     if original is not None and sum(pid == prop and poly.bbox() == old.bbox() for poly, pid, _ in pieces) != 1:
         return None
 
     trial = pya.Layout()
+    trial.technology_name = base.tech.name
     trial.dbu = base.dbu
     cell = trial.create_cell("MOVE")
     out = cell.shapes(trial.layer(*base.tech.layers[layer]))

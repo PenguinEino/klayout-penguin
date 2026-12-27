@@ -224,6 +224,20 @@ class NetWindowTest(unittest.TestCase):
         self.assertGreater(self.used, 60)  # Contacts on a resistor need the whole layout.
         self.assertGreater(self.rules["GA.CO"] + self.rules["GC.ANT"], 0, self.rules)
 
+    def test_antenna_bridge_uses_declared_contact_layer(self):
+        self.open()
+        self.add("", B(-2000, -2000, 42000, 2000), "GR")
+        for net, x in (("G", 0), ("R", 40000)):
+            self.add(net, B(x - 1500, -1500, x + 1500, 1500))
+        self.attach()
+        base = self.ed.base
+        self.assertEqual(net_window._bridges(base)[0][2], set())  # No CO.
+        # Synthetic rule with terminals directly on metal.
+        base.process.antenna_bridges = (("GR", "M1"),)
+        ends = {base._cluster("M1", P(x, 0)) for x in (0, 40000)}
+        self.assertEqual(len(ends), 2)
+        self.assertEqual(net_window._bridges(base)[0][2], ends)
+
     def test_resistor_joins_the_antenna_check(self):
         """A gate can discharge through a resistor that separates two nets."""
         self.open()

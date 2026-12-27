@@ -253,13 +253,27 @@ class ProcessRules:
     def routing_errors(self, layer, added, original):
         return ()
 
+    remote_rules = frozenset()  # Rules a detached click check cannot confirm.
+
+    def click_context(self, layer, region, context, find):
+        """Complete masks for confirming a violation locally, or None for a full check.
+
+        context(additions) supplies the ordinary DRC surroundings. find(layer, boxes)
+        fetches whole polygons for dependencies beyond those surroundings.
+        """
+        return None
+
+    def isolated_metal(self, layer, window, index):
+        """Can this closed neighborhood be checked on one metal layer alone?"""
+        return False
+
     # Layers whose edits net_window may judge without the rest of the layout.
     # An adapter lists a layer only if no rule on it depends on distant masks
     # that _drc_context and beyond() leave out.
     local_layers = frozenset()
     role_masks = {}  # Derived conductor -> drawn mask
     split_masks = {}  # Drawn mask -> masks that divide it into conductors
-    antenna_bridges = ()  # Layers that join nets for the antenna check only
+    antenna_bridges = ()  # (bridge, contact) layers that join nets for the antenna check only
     whole_masks = ()  # A rule that starts at one of their ends can describe the other
     shape_layers = ()  # Changes here can also affect checks on the constituent polygons.
 
@@ -411,6 +425,10 @@ class ProcessRules:
 
     instance_layers = ()
     contact_masks = ()  # Drawn device layers that a snap may neither join nor overlap.
+
+    def wire_exclusions(self):
+        """Layer -> region where overlapping wires or cuts belong to a drawn device."""
+        return {}
 
     completion_rules = frozenset()
     body_layers = {}  # Conductors of a device body that the user draws, with their names.
@@ -587,6 +605,7 @@ class Technology:
     # Ordered bottom to top in routing. Contacts are separate device landings.
     via_names: Optional[tuple] = None
     transitions: Mapping[str, tuple] = field(init=False, repr=False)
+    cut_metals: Mapping[str, frozenset] = field(init=False, repr=False)
     device_step_um: Optional[float] = None
     bare_dimension_um: float = 1e6  # SPICE defaults to metres
 
@@ -612,8 +631,22 @@ class Technology:
             if not math.isfinite(unit) or unit <= 0:
                 raise ValueError("Invalid device dimension unit or step")
         object.__setattr__(self, "transitions", MappingProxyType(self._transitions()))
+        object.__setattr__(self, "cut_metals", MappingProxyType(self._cut_metals()))
         object.__setattr__(self, "halo_um", max(self.halo_um, *(s for _, s in self.widths_spaces.values()),
                                                *(s for _, s in self.wide.values())))
+
+    def _neighbors(self, cut):
+        return {b if a == cut else a for a, b in self.connections if cut in (a, b)}
+
+    def _cut_metals(self):
+        """Routing layers connected through each via or device contact in a landing."""
+        cuts = {}
+        for pads in self.landings.values():
+            layers = {name for name, _ in pads}
+            for cut in layers.difference(self.routing):
+                for metal in self._neighbors(cut).intersection(layers, self.routing):
+                    cuts.setdefault(cut, set()).add(metal)
+        return {cut: frozenset(metals) for cut, metals in cuts.items()}
 
     def _transitions(self):
         names = self.via_names
@@ -629,9 +662,8 @@ class Technology:
                 raise ValueError(f"{name} needs two metals and one cut")
             lower, upper = metals
             cut, = stack.keys() - set(metals)
-            neighbors = {b if a == cut else a for a, b in self.connections if cut in (a, b)}
             if (self.routing.index(upper) != self.routing.index(lower) + 1
-                    or neighbors != set(metals)):
+                    or self._neighbors(cut) != set(metals)):
                 raise ValueError(f"{name} must connect adjacent metals through {cut}")
             transitions[name] = lower, cut, upper
         return transitions
@@ -676,6 +708,12 @@ def register(tech):
     if not tech.name or tech.name == TR1UM.name or tech.name in _adapters:
         raise ValueError(f"Invalid or duplicate process name {tech.name!r}")
     _adapters[tech.name] = tech
+
+
+def registered():
+    """The built-in process followed by all explicitly registered adapters."""
+    from .tr1um import TR1UM
+    return (TR1UM, *_adapters.values())
 
 
 def current(top=None):

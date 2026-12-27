@@ -41,30 +41,23 @@ class Wires:
     def __init__(self, ed):
         self.ed, self.base = ed, ed.base
         tech, layout = self.base.tech, ed.top.layout()
-        landings = [[name for name, _ in stack] for stack in tech.landings.values()]
-        self.metals = set(tech.routing)
-        self.cuts = {name for stack in landings for name in stack if name not in self.metals}
-        self.stacks = {cut: {name for stack in landings if cut in stack for name in stack} - {cut}
-                       for cut in self.cuts}
-        self.numbers = {layout.find_layer(*tech.layers[name]): name for name in self.metals | self.cuts}
+        self.metals, self.cuts = set(tech.routing), tech.cut_metals
+        self.numbers = {layout.find_layer(*tech.layers[name]): name for name in self.metals | self.cuts.keys()}
         self.numbers.pop(None, None)
         self.indices = {name: number for number, name in self.numbers.items()}
-        # Poly over diffusion and its contacts belong to a hand-drawn device.
-        self.active = pya.Region()
-        for name in ("AN", "AP"):
-            if name in self.base.layers:
-                self.active += self.base.layers[name]
+        self.exclusions = self.base.process.wire_exclusions()
         self.terminals = [a for a in self.base.anchors if _is_terminal(a)]
         self._owned, self._near = {}, {}
 
     def refusal(self, layer, shape):
         """Why this shape of the cell is not a wire."""
-        if layer not in self.metals | self.cuts or not (shape.is_box() or shape.is_path() or shape.is_polygon()):
+        if ((layer not in self.metals and layer not in self.cuts)
+                or not (shape.is_box() or shape.is_path() or shape.is_polygon())):
             return pick("配線とビアだけを広げられます", "Only wires and vias can be widened")
         if shape.property(schematic._ID) is not None:
             return pick("端子のパッドです。つながる配線を選んでください", "This is a port pad. Select the wire on it")
-        if (layer in ("GC", "CO") and not self.active.is_empty()
-                and not (pya.Region(shape.polygon) & self.active).is_empty()):
+        excluded = self.exclusions.get(layer)
+        if excluded is not None and not excluded.is_empty() and not (pya.Region(shape.polygon) & excluded).is_empty():
             return pick("手描きの素子の一部です。配線を選んでください", "This belongs to a drawn device. Select a wire")
         return ""
 
@@ -125,9 +118,8 @@ class Wires:
         for piece in ((joined.merged() & window) - core).each_merged():
             piece = pya.Region(piece)
             arms += not piece.interacting(rim).is_empty() and not piece.interacting(core).is_empty()
-        for cut in self.cuts:
-            if layer in self.stacks[cut] and any(True for _ in self.touching(cut, core.bbox(),
-                                                                            pya.Polygon(core.bbox()))):
+        for cut, metals in self.cuts.items():
+            if layer in metals and any(self.touching(cut, core.bbox(), pya.Polygon(core.bbox()))):
                 arms += 1
         return True, arms <= 2
 
@@ -141,7 +133,8 @@ class Wires:
         for item in self.touching(layer, polygon.bbox(), polygon):
             if self.key(*item) != key:
                 yield item
-        for other in self.stacks[layer] if layer in self.cuts else [c for c in self.cuts if layer in self.stacks[c]]:
+        others = self.cuts[layer] if layer in self.cuts else (c for c, metals in self.cuts.items() if layer in metals)
+        for other in others:
             yield from self.touching(other, polygon.bbox(), polygon)
 
     def expand(self, seeds, stage):

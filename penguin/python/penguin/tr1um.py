@@ -21,7 +21,7 @@
 #  The notice above covers the parts from the PDK. The rest of the file is under
 #  the license of KLayout Penguin, see LICENSE and COPYRIGHT.
 #  SPDX-License-Identifier: GPL-3.0-or-later AND Apache-2.0
-#  Modified for the Penguin KLayout fork since 2026-12-20, last 2026-12-27.
+#  Modified for the Penguin KLayout fork since 2026-12-20, last 2026-12-28.
 #  TR-1um, https://github.com/OpenSUSI/TR-1um
 #  commit 2872e411554dd9bb9f9026a57c76228ce8782b0b
 #  Adapted from run.drc and 00_Layers.drc to 04_TapeOut.drc in
@@ -710,9 +710,52 @@ class Rules(DeviceRules):
     split_masks = {"AN": ("GC", "WN"), "AP": ("GC", "WN", "CO")}
     code_layers = {"GA": ("GC",), "DN": ("AN",), "DP": ("AP",), "AA": ("AN", "AP"), "CX": ("AC", "WN"),
                    "M1P": ("M1", "PO"), "M2P": ("M2", "PO")}
-    antenna_bridges = ("AR", "GR")
+    antenna_bridges = (("AR", "CO"), ("GR", "CO"))
     whole_masks = ("V1", "CO", "AR", "GR", "AC")
     shape_layers = ("AC", *_AC_EDGES)
+
+    _click_layers = frozenset(("M1", "V1", "M2", "CO", "GC", "AN", "AP", "WN", "AR", "AC", "GR", "ESD"))
+
+    def click_context(self, layer, region, context, find):
+        if self.tech is not TR1UM or layer not in self._click_layers or self._die is not None:
+            return None
+        near = dict(context({layer: region}))
+        # Diffusion belongs to a net only between its gates, and a well has the
+        # rules of the resistor or capacitor inside it. Both can be far away.
+        # A drawing that turns a well into another kind brings new rules to all of
+        # it, and to everything within the largest spacing of a well.
+        turns = layer in ("WN", "AR", "AC")
+        inside, reach = (tuple(near), self._u(14)) if turns else (("AR", "AC"), 0)
+        for owners, needed in ((("AN", "AP"), ("GC", "WN", "ESD")), (("WN",), inside)):
+            margin = reach if owners == ("WN",) else 0
+            boxes = [p.bbox().enlarged(margin) for k in owners for p in near[k].each()]
+            if boxes:
+                for k in needed:
+                    near[k] = (near[k] + find(k, boxes)).merged()
+        if layer in self.role_cuts and not (near["AN"] + near["AP"]).interacting(region).is_empty():
+            # Each piece of the cut diffusion keeps the net of its own contacts,
+            # which can be far away. This can also change a device of the schematic.
+            return None
+        if layer not in ("M1", "V1", "M2"):
+            # One valid resistor activates the contact rules on all others.
+            for k in ("AR", "GR"):
+                if (layer == k or not near[k].is_empty()) and near[k].count() != self.layers[k].count():
+                    return None
+        if not near["PO"].is_empty():
+            return None
+        return near
+
+    def isolated_metal(self, layer, window, index):
+        # A closed SCRB ring adds a cross-boundary spacing check.
+        if self.tech is not TR1UM or layer not in ("M1", "M2") or self._die is not None:
+            return False
+        # Neither metal has a global connection. Only V1 and CO connect
+        # layers. Even a distant pad opening or pad cut can constrain metal.
+        for name in ("V1", "CO", "AC", "PTECT", "PO"):
+            search = self.pad_window(window) if name in ("PO", "V1") else window
+            if next(index[name].each_touching(search), None) is not None:
+                return False
+        return True
 
     def guard_masks(self):
         r = self.layers
@@ -972,6 +1015,11 @@ class Rules(DeviceRules):
     # Rows line up on their rails, wells and active areas.
     instance_layers = ("M1", "M2", "GC", "WN", "AN", "AP")
     contact_masks = ("WN", "AN", "AP", "AR", "AC", "GC", "GR")
+
+    def wire_exclusions(self):
+        # Poly over diffusion and contacts on diffusion belong to a hand-drawn device.
+        active = self.layers["AN"] + self.layers["AP"]
+        return {"GC": active, "CO": active}
 
     def partial_spacing(self, layer):
         if layer == "WN":
