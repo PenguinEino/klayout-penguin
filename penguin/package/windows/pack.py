@@ -28,9 +28,9 @@ import collect
 NAME = "KLayout Penguin"
 PREFIX = "mingw-w64-ucrt-x86_64-"
 # What Windows 10 itself has. Anything else that is needed and not in the packages is an error.
-SYSTEM = set("""advapi32 authz bcrypt comctl32 comdlg32 crypt32 d3d11 d3d12 d3d9 dnsapi dwmapi dwrite dxgi gdi32 imagehlp
-imm32 iphlpapi kernel32 mpr ncrypt netapi32 ntdll ole32 oleaut32 propsys rpcrt4 secur32 setupapi shcore shell32 shlwapi
-user32 userenv usp10 uxtheme version winhttp winmm ws2_32 wtsapi32""".split())
+SYSTEM = set("""advapi32 authz bcrypt comctl32 comdlg32 crypt32 d3d11 d3d12 d3d9 dbghelp dnsapi dwmapi dwrite dxgi gdi32
+imagehlp imm32 iphlpapi kernel32 mpr ncrypt netapi32 ntdll ole32 oleaut32 propsys psapi rpcrt4 secur32 setupapi shcore
+shell32 shlwapi user32 userenv usp10 uxtheme version winhttp winmm ws2_32 wtsapi32""".split())
 QT_PLUGINS = ("platforms/qwindows.dll", "platforms/qoffscreen.dll", "styles/qmodernwindowsstyle.dll",
               "imageformats/qgif.dll", "imageformats/qico.dll", "imageformats/qjpeg.dll", "tls/qschannelbackend.dll")
 # Without tests, installers and own windows. The modules need Tcl/Tk or ncurses, or are only there for tests.
@@ -130,6 +130,7 @@ class Package:
         # ApplicationBase::init_app loads db_plugins with LoadLibraryW before loading lay_plugins.
         db_plugins = {path.name.lower() for path in self.programs if path.parent == Path("db_plugins")}
         queue = list(self.programs)
+        missing = set()
         while queue:
             path = queue.pop()
             for name in map(str.lower, imported(self.top / path)):
@@ -139,10 +140,13 @@ class Package:
                         or name.removesuffix(".dll") in SYSTEM:
                     continue
                 if name not in there:
-                    raise SystemExit(f"{path} needs {name}, which is neither in MSYS2 nor in Windows")
+                    missing.add(f"{path} needs {name}")
+                    continue
                 have.add(name)
                 self.put(there[name], Path(there[name].name))
                 queue.append(Path(there[name].name))
+        if missing:
+            raise SystemExit("Unresolved DLL imports:\n" + "\n".join(sorted(missing)))
 
 
 def assemble(package):
