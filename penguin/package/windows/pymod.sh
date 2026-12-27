@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Build the three extension modules imported by the embedded interpreter's "import pya".
+# Build the Python bindings for the KLayout and Qt libraries shipped in the ZIP.
 set -euo pipefail
 src=$(cd "$(dirname "$0")/../../.." && pwd -P)
 build=$(cd "$1" && pwd -P)
@@ -22,23 +22,34 @@ work=$(mktemp -d "$build/pymod-build.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 out="$build/pymod"
 mkdir -p "$out/pya" "$out/klayout"
-for module in tl db pya; do
-  mkdir "$work/$module"
-  # Copy the Python files below instead of relying on qmake's Windows post-link shell.
-  (
-    cd "$work/$module"
-    ${QMAKE:-qmake6} "$src/src/pymod/$module/$module.pro" CONFIG+=release \
-      HAVE_QT=1 HAVE_QTBINDINGS=1 HAVE_QT_XML=1 HAVE_QT_NETWORK=1 HAVE_QT_PRINTSUPPORT=1 \
-      HAVE_QT_DESIGNER=0 HAVE_QT_UITOOLS=0 HAVE_QT_MULTIMEDIA=0 HAVE_QT_SQL=0 HAVE_QT_SVG=0 \
-      HAVE_GIT2=1 HAVE_LSTREAM=1 HAVE_PYTHON=1 "PYTHONLIBFILE=${python[0]}" \
-      "PYTHONINCLUDE=${headers[0]%/*}" PYTHONEXTSUFFIX=.pyd \
-      "KLAYOUT_VERSION=${KLAYOUT_VERSION:?}" KLAYOUT_VERSION_DATE=package KLAYOUT_VERSION_REV=package \
-      -after QMAKE_POST_LINK=
-    mingw32-make -f Makefile.Release
-  )
+# Use the standard module graph, excluding the tests and sample. Copy the
+# Python sources below instead of relying on qmake's Windows post-link shell.
+(
+  cd "$work"
+  ${QMAKE:-qmake6} "$src/src/pymod/pymod.pro" -recursive CONFIG+=release \
+    HAVE_QT=1 HAVE_QTBINDINGS=1 HAVE_QT_XML=1 HAVE_QT_NETWORK=1 HAVE_QT_PRINTSUPPORT=1 \
+    HAVE_QT_DESIGNER=0 HAVE_QT_UITOOLS=0 HAVE_QT_MULTIMEDIA=0 HAVE_QT_SQL=0 HAVE_QT_SVG=0 \
+    HAVE_GIT2=1 HAVE_LSTREAM=1 HAVE_PYTHON=1 "PYTHONLIBFILE=${python[0]}" \
+    "PYTHONINCLUDE=${headers[0]%/*}" PYTHONEXTSUFFIX=.pyd \
+    "KLAYOUT_VERSION=${KLAYOUT_VERSION:?}" KLAYOUT_VERSION_DATE=package KLAYOUT_VERSION_REV=package \
+    -after "SUBDIRS -= unit_tests bridge_sample" QMAKE_POST_LINK=
+  mingw32-make -j"${JOBS:-3}" release
+)
+packages=(tl db lay lib rdb pex)
+qt=(QtCore QtGui QtWidgets QtNetwork QtPrintSupport QtXml QtCore5Compat)
+for module in "${packages[@]}" pya; do
   cp "$work/${module}core.dll" "$out/klayout/${module}core.pyd"
   mkdir -p "$out/klayout/$module"
   cp "$src/src/pymod/distutils_src/klayout/$module/"*.py "$out/klayout/$module/"
 done
-cp "$src/src/pymod/__init__.py.qt5" "$out/klayout/__init__.py"
+for module in "${qt[@]}"; do
+  cp "$work/$module.dll" "$out/klayout/$module.pyd"
+done
+# The stock Qt list also advertises bindings disabled in this build.
+{
+  cat "$src/src/pymod/distutils_src/klayout/__init__.py"
+  printf '__all__ = ['
+  printf '"%s", ' "${packages[@]}" "${qt[@]}"
+  printf ']\n'
+} > "$out/klayout/__init__.py"
 cp "$src/src/pymod/distutils_src/pya/"*.py "$out/pya/"

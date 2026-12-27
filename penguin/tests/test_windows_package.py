@@ -32,11 +32,14 @@ class WindowsPackage(unittest.TestCase):
     def test_python_bindings(self):
         root = self.package.build / "pymod"
         wrappers = ("pya/__init__.py", "klayout/__init__.py", "klayout/pya/__init__.py", "klayout/tl/__init__.py",
-                    "klayout/db/__init__.py", "klayout/db/pcell_declaration_helper.py")
+                    "klayout/db/__init__.py", "klayout/db/pcell_declaration_helper.py", "klayout/lay/__init__.py",
+                    "klayout/lib/__init__.py", "klayout/rdb/__init__.py", "klayout/pex/__init__.py")
+        extensions = ("tlcore", "dbcore", "pyacore", "laycore", "libcore", "rdbcore", "pexcore",
+                      "QtCore", "QtGui", "QtWidgets", "QtNetwork", "QtPrintSupport", "QtXml", "QtCore5Compat")
         for name in wrappers:
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(name)
-        for name in ("tlcore", "dbcore", "pyacore"):
+        for name in extensions:
             (root / "klayout" / (name + ".pyd")).write_text("runtime.dll")
         (root / "pya/Makefile").touch()
         (self.package.msys / "ucrt64/bin/runtime.dll").write_text("kernel32.dll")
@@ -46,10 +49,11 @@ class WindowsPackage(unittest.TestCase):
         for name in wrappers:
             self.assertEqual((out / name).read_text(), name)
         self.assertFalse((out / "pya/Makefile").exists())
-        for name in ("tlcore", "dbcore", "pyacore"):
+        for name in extensions:
             self.assertEqual(self.package.programs[Path(f"pymod/klayout/{name}.pyd")], (None, None))
         self.assertTrue((self.package.top / "runtime.dll").is_file())
-        for name in ("pya/__init__.py", "klayout/db/pcell_declaration_helper.py", "klayout/pyacore.pyd"):
+        for name in ("pya/__init__.py", "klayout/db/pcell_declaration_helper.py", "klayout/pyacore.pyd",
+                     "klayout/QtCore.pyd", "klayout/lay/__init__.py"):
             source = root / name
             source.unlink()
             with self.assertRaisesRegex(SystemExit, name):

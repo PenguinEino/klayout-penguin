@@ -23,7 +23,7 @@ ZIP 全体を展開し、`KLayout Penguin` フォルダーの **KLayout Penguin.
    bash klayout-penguin/penguin/package/windows/pymod.sh build
    ```
 
-   本体の DLL をキャッシュから復元したときも、2 行目は実行する。起動時の `import pya` に必要な `tlcore`、`dbcore`、`pyacore` と Python ファイルが `build/pymod` にそろう。
+   本体の DLL をキャッシュから復元したときも、2 行目は実行する。起動時に読む `pya` と `klayout.QtCore` を含め、同梱の KLayout と Qt に対応する Python 拡張 14 個と Python ファイルを `build/pymod` に置く。並列数は `JOBS` で指定できる（既定は 3）。
 
 3. PowerShell で新しいフォルダーに梱包する。
 
