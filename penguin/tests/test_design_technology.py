@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Synthetic wiring only. No PCells, physical input or foundry signoff."""
+"""Synthetic wiring only. No foundry PCells, physical input or foundry signoff."""
 from dataclasses import replace
 from pathlib import Path
 import sys
@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 
 import pya
-from penguin import connected, editor, native_via, schematic, stock_draw, streams, tech, ui, verify
+from penguin import click_choice, connected, editor, native_via, overlap, schematic, stock_draw, streams, tech, ui, verify
 
 sys.path.insert(0, str(Path(__file__).parent))
 import draw
@@ -222,6 +222,67 @@ class DesignTechnology(unittest.TestCase):
         window.cm_undo()
         self.assertIsNone(self.top.property("older"))
         dock.tick()
+
+    def test_overlap_uses_displayed_process(self):
+        # Equal areas. A cut would win even when lo is current.
+        square = B(-400, -400, 400, 400)
+        editor.put(self.top, "A", {"lo": R(square)})
+        lo = self.layout.layer(*STACK.layers["lo"])
+        others = (self.layout.layer(19, 0), self.layout.layer(*STACK.labels["lo"]),
+                  self.layout.layer(pya.LayerInfo(90, 0, "lo")))
+        for layer in others:
+            self.top.shapes(layer).insert(square)
+        view, point = window.current_view(), pya.DPoint()
+        view.add_missing_layers()
+        view.max_hier()
+        view.zoom_box(pya.DBox(-4, -4, 4, 4))
+
+        def check(ed, net):
+            node = view.begin_layers()
+            while not node.at_end() and node.current().layer_index() != lo:
+                node.next()
+            self.assertFalse(node.at_end())
+            view.current_layer = node
+            rows = overlap.candidates(view, point, ed)
+            expected = {layer: (overlap.SHAPE, "") for layer in others}
+            expected[lo] = overlap.WIRE, net
+            self.assertEqual({r.path.layer: (r.kind, r.net) for r in rows}, expected)
+            chosen = click_choice.guess(view, point, rows, overlap.pixel(view))
+            self.assertEqual([r.path.layer for r in chosen], [lo])
+
+        check(None, "")
+        ed = self.attach()
+        check(ed, "A")
+        ed.dirty = True
+        check(ed, "")
+
+    def test_overlap_uses_contact_in_child(self):
+        child = self.layout.create_cell("CHILD")
+        inst = self.top.insert(pya.CellInstArray(child.cell_index(), pya.Trans()))
+        box = B(-400, -400, 400, 400)
+        editor.put(child, "A", {"lo": R(box), "a": R(box)})
+        ed = self.attach()
+        ed.view.active_cellview().descend([pya.InstElement(inst)])
+        ed.view.max_hier()
+        point = pya.DPoint()
+        rows = overlap.candidates(ed.view, point, ed)
+        self.assertEqual([(r.kind, r.net) for r in rows], [(overlap.WIRE, ""), (overlap.CUT, "")])
+        chosen = click_choice.guess(ed.view, point, rows, overlap.pixel(ed.view))
+        self.assertEqual([r.kind for r in chosen], [overlap.CUT])
+
+    def test_overlap_unknown_and_conflicting_process(self):
+        for pair in (STACK.layers["a"], (19, 0)):
+            self.top.shapes(self.layout.layer(*pair)).insert(B(-400, -400, 400, 400))
+        view = window.current_view()
+        view.add_missing_layers()
+        view.max_hier()
+        view.zoom_box(pya.DBox(-4, -4, 4, 4))
+        for name in ("missing-PDK", STACK.name):
+            self.layout.technology_name = name
+            if name == STACK.name:
+                self.layout.add_meta_info(pya.LayoutMetaInfo(tech.PDK_METADATA, "TR-1um"))
+            rows = overlap.candidates(view, pya.DPoint())
+            self.assertEqual([r.kind for r in rows], [overlap.SHAPE, overlap.SHAPE])
 
     def test_registered_vias(self):
         self.assertIs(tech.registered()[0], editor.PROCESS)

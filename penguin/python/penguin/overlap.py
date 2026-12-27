@@ -9,7 +9,8 @@ from typing import NamedTuple
 
 import pya
 
-from . import click_choice, editor, keys, landmarks, schematic
+from . import click_choice, keys, landmarks, schematic
+from .tech import current
 from .wording import pick, reason
 
 SLACK = 3  # Logical pixels. KLayout itself starts a drag after five.
@@ -197,22 +198,34 @@ def _instance_text(path):
     return (f"{name} · {master}" if schematic.instance_name(inst) else name) + array
 
 
-def _layer_name(view, layout, tech, layer):
+def _technology(cv):
+    """The displayed process is independent of whether we can probe nets."""
+    try:
+        tech = current(cv.cell)
+    except ValueError:
+        return None
+    return tech if not cv.technology or cv.technology == tech.name else None
+
+
+def _layer_name(layout, tech, layer):
     info = layout.get_info(layer)
-    pair = info.layer, info.datatype
-    for table in (tech.layers, tech.labels):
-        for name, spec in table.items():
-            if spec == pair:
-                return name, table is tech.layers
+    if tech is not None:
+        pair = info.layer, info.datatype
+        for table in (tech.layers, tech.labels):
+            for name, spec in table.items():
+                if spec == pair:
+                    return name, table is tech.layers
     return info.name or str(info), False
 
 
 def candidates(view, point, ed=None):
     """Rows for the menu. The net comes from the extraction of an attached layout."""
-    layout = view.active_cellview().layout()
+    cv = view.active_cellview()
+    if not cv.is_valid() or not cv.cell:
+        return []
+    layout, tech = cv.layout(), _technology(cv)
     linked = (ed is not None and ed.view == view and not ed.dirty and not view.is_transacting()
-              and view.active_cellview().cell == ed.top and not view.active_cellview().context_path)
-    tech = ed.base.tech if linked else editor.PROCESS
+              and cv.cell == ed.top and not cv.context_path and ed.base.tech is tech)
     rows = []
     for path, outline in find(view, point):
         size = _size(outline.bbox())
@@ -222,12 +235,13 @@ def candidates(view, point, ed=None):
                                    describe(path)), 0))
             continue
         shape, net = path.shape, ""
-        name, known = _layer_name(view, layout, tech, path.layer)
+        name, known = _layer_name(layout, tech, path.layer)
+        routing = known and name in tech.routing
         if shape.is_text():
             kind, word, note = LABEL, pick("ラベル", "Label"), f" · {shape.text_string}"
         else:
             note = ""
-            if name in tech.routing:
+            if routing:
                 kind, word = WIRE, pick("配線", "Wire")
             elif known and name in tech.cut_metals:
                 kind, word = CUT, pick("ビア", "Via")
@@ -242,7 +256,7 @@ def candidates(view, point, ed=None):
             inside = _place(path.path)
             note += pick(f" · {inside} の中", f" · in {inside}")
         rows.append((Candidate(path, kind, f"{word}   {name}{note}", outline, describe(path), net),
-                     -tech.routing.index(name) if name in tech.routing else 0))
+                     -tech.routing.index(name) if routing else 0))
     rows.sort(key=lambda row: (row[0].kind, len(row[0].path.path), row[1], row[0].outline.area(), row[0].text))
     return [row for row, _ in rows]
 
