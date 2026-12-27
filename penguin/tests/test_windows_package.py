@@ -51,6 +51,20 @@ class WindowsPackage(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "klayout.exe needs pcb.dll"):
             self.package.libraries()
 
+    def test_windows_stack_trace_libraries(self):
+        self.put("klayout_lay.dll", "DbgHelp.dll PSAPI.DLL")
+        self.package.libraries()
+        self.assertEqual(set(self.package.programs), {Path("klayout_lay.dll")})
+
+    def test_all_unresolved_imports(self):
+        self.put("klayout_lay.dll", "dbghelp_extra.dll runtime.dll psapi2.dll")
+        (self.package.msys / "ucrt64/bin/runtime.dll").write_text("unknown.dll")
+        with self.assertRaises(SystemExit) as error:
+            self.package.libraries()
+        self.assertIn("klayout_lay.dll needs dbghelp_extra.dll", str(error.exception))
+        self.assertIn("klayout_lay.dll needs psapi2.dll", str(error.exception))
+        self.assertIn("runtime.dll needs unknown.dll", str(error.exception))
+
     def test_unknown_dependency(self):
         self.put("db_plugins/pcb.dll", "unknown.dll")
         self.put("lay_plugins/pcb_ui.dll", "pcb.dll")
