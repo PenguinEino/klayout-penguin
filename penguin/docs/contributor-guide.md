@@ -29,7 +29,7 @@
   - 正式 DRC/LVS・保存結果復元: `verify.py`, `save_verify.py`, `save_worker.py`, `submission.py`（提出前の検査）, `chip_reference.py`（枠つきチップの回路図）, `saved_results.py`, `reports.py`, `rebuild.py`, `signoff.py`
   - 保存前の控えと復旧: `recovery.py`
   - 検証結果の説明: `explain.py`（入口）, `explain_layout.py`（図形と端子）, `explain_nets.py`（断線と短絡）, `explain_devices.py`（素子）, `trace.py`（短絡した図形）, `explain_tr1um.py`（TR-1um の言葉）, `explain_submission.py`（名前と製造用の層）, `wording.py`（日本語と英語）
-  - PDK アダプタ: `tech.py`（汎用インタフェース）、`tr1um.py`（TR-1um 固有ルール）
+  - PDK アダプタ: `tech.py`（汎用インタフェース）、`tr1um.py`（TR-1um 固有ルール）。[別の PDK に移植するときの確認事項](process-portability.md)
 - **Xschem 連携（`penguin/xschem/bridge.tcl`）**: ファイルベースのメールボックス経由で双方向ハイライト・端子プローブを行う。
 
 ## Mac がない場合（GitHub Actions）
