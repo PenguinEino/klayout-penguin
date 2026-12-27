@@ -34,6 +34,16 @@ class Package(unittest.TestCase):
         """What the smoke test asks of a package holds in the build tree too."""
         self.assertTrue(load("smoke").checks(self.folder))
 
+    def test_public_notices(self):
+        notices = load("collect").public_notices
+        begin, end = "<!-- internal -->\n", "<!-- /internal -->\n"
+        section = begin + "internal record\n" + end
+        self.assertEqual(notices("a\n" + section + "b\n" + section), "a\nb\n")
+        self.assertEqual(notices("a\nb\n"), "a\nb\n")
+        for broken in (begin, end, begin + section + end):
+            with self.assertRaises(SystemExit):
+                notices(broken)
+
 
     def test_example(self):
         """The example is the plain inverter of the drawing tests, without the marks of a schematic."""

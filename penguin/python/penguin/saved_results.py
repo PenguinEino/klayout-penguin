@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-from . import programs, schematic, streams, strict_audit, unconnected, verify
+from . import programs, schematic, streams, strict_audit, system, unconnected, verify
 from .tech import current, pya
 from .wording import reason, say
 
@@ -46,18 +46,18 @@ class Worker:
         self.generation = ed.geometry_generation
         self.path = path
         self.request = json.dumps(_request(ed, path), sort_keys=True, allow_nan=False)
-        self.temp = tempfile.TemporaryDirectory(prefix="penguin-restore-")
+        self.temp = tempfile.TemporaryDirectory(prefix="penguin-restore-", ignore_cleanup_errors=system.WINDOWS)
         self.work = Path(self.temp.name).resolve()
         self.started = time.monotonic()
         try:
-            (self.work / "request.json").write_text(self.request)
+            (self.work / "request.json").write_text(self.request, encoding="utf-8")
             env = dict(os.environ, TMPDIR=str(self.work), KLAYOUT_HOME=str(self.work / "home"))
             # Not -b: it skips the PDK macro that registers the PCells.
             # The deck and Xschem inherit this dedicated process group.
             with (self.work / "log").open("wb") as log:
-                self.process = subprocess.Popen(
+                self.process = system.start(
                     [programs.klayout() or "klayout", "-zz", "-nc", "-r", str(Path(__file__).resolve().with_name("restore_worker.py"))],
-                    env=env, cwd=self.work, start_new_session=True, stdout=log, stderr=subprocess.STDOUT)
+                    env=env, cwd=self.work, stdout=log, stderr=subprocess.STDOUT)
         except Exception:
             self.temp.cleanup()
             raise
@@ -65,10 +65,7 @@ class Worker:
 
     def close(self):
         atexit.unregister(self.close)
-        try:
-            programs.stop_group(self.process)
-        except ProcessLookupError:
-            pass
+        programs.stop_child(self.process)
         self.process.wait(timeout=1)
         self.temp.cleanup()
 
@@ -80,7 +77,7 @@ class Worker:
         elapsed = time.monotonic() - self.started
         if elapsed > 300:
             raise ValueError("Saved result check timed out")
-        status = self.process.poll()
+        status = system.worker_status(self.process)
         if status is None:
             stage = self.work / "stage"
             label = stage.read_text() if stage.exists() else "Starting saved result check"

@@ -407,6 +407,13 @@ Move のクリックを止めたときは、図形と素子をカーソルに付
 - PDK は、試験に使った版だけを使う。
 - 保存したレイアウトは、PDK の置き場所が変わっても、中のファイルが同じなら回路図とのつながりを保つ。
 
+## 配布物
+
+- [Windows x64 の試験版](../package/windows/README.md)は ZIP 全体を展開し、`KLayout Penguin.exe` をダブルクリックする。Python と Ruby も同梱する。**File → New Layout** で作った図には、保存前から TR-1um の吸着とリアルタイム DRC が働き、公式 DRC も実行できる。
+- Nix なしの配布物は、この KLayout をまるごとビルドした物に、Penguin と TR-1um の PDK を同梱する。引数も環境変数もなしで起動する（[作り方と置き場所](../package/README.md)）。
+- 設定は `~/.klayout-penguin` に分ける。普段の KLayout の設定、入っている別の KLayout や Python には触らず、影響も受けない。
+- Xschem は同梱しない。入っていれば使う。ないときは `.sch` を読む操作だけを、理由を出して断る。
+
 ## 作らないもの
 
 - 既存の配線の押しのけ。よける機能と、手で横へずらす機能までにする。

@@ -2,12 +2,15 @@
 """Synthetic Qt controls, real KLayout child and process group. Run via penguin/run."""
 import os
 from pathlib import Path
+import select
 import signal
+import subprocess
 import tempfile
 import time
+from unittest.mock import patch
 
 import pya
-from penguin import ui, verify
+from penguin import system, ui, verify
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import channels
@@ -61,6 +64,29 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("PENGUIN_RESULTS")) as tmp:
     report = verify.run(ed.top, ed.project, root)
     assert report["lvs_match"] and report["drc_count"] == 0
     path = Path(report["directory"]) / "result.json"
+
+    # A crash leaves a running deck in the worker's group. Poll must not
+    # release the leader's PID before close can safely stop that group.
+    start = system.start
+
+    def crash(command, **options):
+        options["stdout"] = subprocess.PIPE
+        return start(["/bin/sh", "-c", "sleep 20 & exit 9"], **options)
+
+    with patch.object(system, "start", crash):
+        restore.start(path)
+    worker = restore.worker
+    end = time.monotonic() + 5
+    while restore.worker and time.monotonic() < end:
+        panel.call(restore.poll)
+        time.sleep(.01)
+    assert "worker failed (9)" in panel.status.text, panel.status.text
+    assert not restore.worker and not panel.report and worker.process.returncode == 9 and not worker.work.exists()
+    # The deck inherits stdout. EOF proves it exited even where init has
+    # not reaped its zombie yet and killpg(..., 0) still finds the group.
+    with worker.process.stdout as pipe:
+        assert select.select([pipe], [], [], 2)[0] and pipe.read() == b"", "Orphaned deck"
+    print("Failed restore left no deck PASS", flush=True)
 
     ticks = []
     timer = pya.QTimer(panel.widget)

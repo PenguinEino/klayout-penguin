@@ -34,6 +34,7 @@ proc pg_export {path} {
     # a library symbol ahead of a same-named file beside the schematic.
     set symbol [file normalize [abs_sym_path [file rootname [xschem get current_name]].sym]]
     set file [open $path.header w]
+    fconfigure $file -encoding utf-8
     puts -nonewline $file $symbol
     close $file
     if {[file isfile $symbol]} {

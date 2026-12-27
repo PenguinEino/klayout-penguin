@@ -48,6 +48,14 @@ Edits like moving and deleting are not blocked; click "…" to see the violation
 
 ## Install
 
+### Windows 10 / 11 x64 (experimental)
+
+1. [Build the ZIP](penguin/package/windows/README.md) and extract the entire archive. This build is unsigned.
+2. Double-click **KLayout Penguin.exe** in the extracted folder. Python, Ruby and the TR-1um PDK are included.
+3. Choose **File → New Layout**. Snapping and DRC work before you save the layout. Reading `.sch` schematics requires a separate Xschem installation.
+
+### macOS and Linux
+
 1. First time only: install Nix following the install section of [PenguinEino/eda](https://github.com/PenguinEino/eda). Skipping the cache settings starts a KLayout build, which takes a long time.
 2. Run:
 
@@ -62,7 +70,7 @@ nix run github:PenguinEino/eda#klayout-penguin
 ## Support
 
 - PDK: OpenSUSI TR-1um only for now.
-- OS: macOS 14 or later (Apple Silicon), Linux (x86_64). Windows, Intel Macs, and ARM Linux are not supported.
+- OS: macOS 14 or later (Apple Silicon), Linux (x86_64). Windows 10 / 11 x64 builds are experimental. Intel Macs and ARM Linux are not supported.
 
 ## Status
 

@@ -31,4 +31,4 @@ try:
     output = audit(strict_audit.read_json(Path("request.json")))
 except Exception as exc:
     output = dict(error=str(exc))
-Path("response.json").write_text(json.dumps(output, allow_nan=False))
+Path("response.json").write_text(json.dumps(output, allow_nan=False), encoding="utf-8")

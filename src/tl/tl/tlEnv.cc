@@ -81,7 +81,9 @@ void set_env (const std::string &name, const std::string &value)
   const std::string &s = s_env_map [name];
 
 #if defined(_WIN32)
-  _putenv (const_cast<char *> (s.c_str ()));
+  //  Keep the UTF-8 paths of the package and the user profile intact,
+  //  even when the Windows ANSI code page cannot represent them.
+  _wputenv (tl::to_wstring (s).c_str ());
 #else
   putenv (const_cast<char *> (s.c_str ()));
 #endif
@@ -103,7 +105,7 @@ void unset_env (const std::string &name)
   const std::string &s = s_env_map [name];
 
 #if defined(_WIN32)
-  _putenv (const_cast<char *> (s.c_str ()));
+  _wputenv (tl::to_wstring (s).c_str ());
 #else
   putenv (const_cast<char *> (s.c_str ()));
 #endif

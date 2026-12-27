@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Windows toolchain
+description: The MSYS2 packages of packages.lock in C:\msys64, without pacman
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: msys-packages
+        key: windows-packages-${{ hashFiles('klayout-penguin/penguin/package/windows/packages.lock') }}
+
+    - shell: pwsh
+      env:
+        PENGUIN_MSYS_CACHE: ${{ github.workspace }}\msys-packages
+      run: |
+        # Use only the locked UCRT64 packages, even if the runner already has some.
+        if (Test-Path C:\msys64\ucrt64) { Rename-Item C:\msys64\ucrt64 ucrt64-original }
+        python -I klayout-penguin\penguin\package\windows\lock.py --unpack C:\msys64
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        # Keep workspace names out of __FILE__ and keep paths short for MinGW.
+        git -C klayout-penguin checkout-index --all --prefix=D:/penguin/source/
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+    - shell: C:\msys64\usr\bin\bash.exe --noprofile --norc -eo pipefail {0}
+      run: |
+        PATH=/ucrt64/bin:/usr/bin
+        for tool in g++ ccache mingw32-make qmake6; do
+          "$tool" --version
+        done

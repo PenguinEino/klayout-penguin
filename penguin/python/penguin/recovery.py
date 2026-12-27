@@ -6,15 +6,12 @@ the system releases the lock even when the program is killed. A folder that has
 copies but no lock therefore belongs to a program that ended without closing.
 """
 from datetime import datetime
-import fcntl
 import json
-import os
 from pathlib import Path
-import shutil
 import tempfile
 import time
 
-from . import bottom_line, schematic, verify
+from . import bottom_line, schematic, system, verify
 from .tech import pya
 from .wording import say
 
@@ -37,7 +34,7 @@ def _lock(folder, *, create=False):
     except OSError:
         return None  # Its owner is just creating it, or the place is not readable.
     try:
-        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        system.lock(stream)
     except OSError:
         stream.close()
         return None
@@ -115,8 +112,7 @@ class Controller:
             return
         self.closed = True
         if self.lock:
-            shutil.rmtree(self.folder, ignore_errors=True)
-            self.lock.close()
+            system.remove_locked(self.folder, self.lock)
         for _, lock in self.offered or ():
             lock.close()
 
@@ -191,6 +187,8 @@ class Controller:
             self.root.mkdir(parents=True, exist_ok=True)
             folder = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-%H%M%S-"), dir=self.root))
             self.lock, self.folder = _lock(folder, create=True), folder
+            if not self.lock:
+                raise OSError(f"Cannot lock recovery folder: {folder}")
         self.count += 1
         started = time.monotonic()
         layout = self.folder / f"{self.count}.oas"
@@ -209,7 +207,7 @@ class Controller:
                         attached=bool(ed), cell=cell.name if cell else "", technology=doc.cv.technology,
                         filename=doc.cv.filename(), time=time.time())
             staged.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            staged.replace(record)
+            system.replace(staged, record)
             copy = Copy(record)
         except BaseException:
             for path in filter(None, (record, staged, layout, sidecar)):
@@ -243,8 +241,7 @@ class Controller:
             if any(folder.glob("*[0-9].json")):
                 self.offered.append((folder, lock))
             else:
-                shutil.rmtree(folder, ignore_errors=True)
-                lock.close()
+                system.remove_locked(folder, lock)
         self.show()
 
     def copies(self):
@@ -335,6 +332,5 @@ class Controller:
             if any(folder.glob("*[0-9].json")):
                 kept.append((folder, lock))
             else:
-                shutil.rmtree(folder, ignore_errors=True)
-                lock.close()
+                system.remove_locked(folder, lock)
         self.offered = kept

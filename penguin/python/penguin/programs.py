@@ -8,12 +8,11 @@ from contextlib import closing
 import os
 from pathlib import Path
 import shutil
-import signal
 import subprocess
-import sys
 import tempfile
 import time
 
+from . import system
 from .wording import say
 
 # A program started from the desktop gets a shorter PATH than a terminal, above all on macOS.
@@ -63,24 +62,10 @@ def xschem_environment(**extra):
     return env
 
 
-def stop_group(process):
-    """End a process that was started with start_new_session, and everything below it."""
-    if sys.platform == "win32":  # No process groups there.
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        os.killpg(process.pid, signal.SIGKILL)
-
-
 def stop_child(child):
-    """Signal only the group of this still unreaped child, even during a late cancellation."""
-    if child.returncode is None:
-        try:
-            stop_group(child)
-        except (ProcessLookupError, PermissionError):
-            # Not a group leader, or a group Darwin is still reaping.
-            if child.poll() is None:
-                child.kill()
+    """Never signal a POSIX group after its leader has been reaped and its PID could be reused."""
+    if system.WINDOWS or child.returncode is None:
+        system.kill(child)
 
 
 def finish(steps):
@@ -92,7 +77,7 @@ def finish(steps):
                 command, options = steps.send(result)
             except StopIteration as done:
                 return done.value
-            result = subprocess.run(command, capture_output=True, text=True, **options)
+            result = system.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", **options)
 
 
 def pending(steps):
@@ -109,8 +94,9 @@ def pending(steps):
             except StopIteration:
                 return
             timeout = options.pop("timeout")
-            with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
-                child = subprocess.Popen(command, stdout=out, stderr=err, start_new_session=True, **options)
+            with (tempfile.TemporaryFile("w+", encoding="utf-8") as out,
+                  tempfile.TemporaryFile("w+", encoding="utf-8") as err):
+                child = system.start(command, stdout=out, stderr=err, **options)
                 try:
                     yield child, time.monotonic() + timeout
                     out.seek(0)

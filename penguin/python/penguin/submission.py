@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import time
 
-from . import chip_reference, verify
+from . import chip_reference, system, verify
 from .tech import current
 from .wording import say
 
@@ -133,7 +133,7 @@ class Job(verify.Deck):
         self.lvs_note = ""
         self.sheet = str(sheet)
         self.reference = self.directory / "reference.spice"
-        self.reference.write_text(text, encoding="utf-8")
+        self.reference.write_text(text, encoding="utf-8", newline="\n")
         # Not the files of this moment. They may have been saved after Xschem read them.
         self.inputs.update({str(self.reference): verify.digest(self.reference)}, **files)
 
@@ -218,7 +218,7 @@ class Job(verify.Deck):
         # LVS that did not run is None: neither a match nor a mismatch.
         match, port_error = None, ""
         if self.lvs:
-            log = (self.directory / "lvs.log").read_text(errors="replace").splitlines()
+            log = (self.directory / "lvs.log").read_text(encoding="utf-8", errors="replace").splitlines()
             match = current().compare_lvs(log)
             dropped = match and chip_reference.missing_ports(
                 self.reference.read_text(encoding="utf-8"),
@@ -244,7 +244,7 @@ class Job(verify.Deck):
         with staged.open("x", encoding="utf-8") as output:
             output.write(json.dumps(result, indent=2) + "\n")
         self._unchanged()
-        staged.replace(self.directory / "submission.json")
+        system.replace(staged, self.directory / "submission.json")
         self._unchanged()
         self.incomplete.unlink()
         self.result = result

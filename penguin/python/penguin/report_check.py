@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from . import lvs_order, verify
+from . import lvs_order, system, verify
 from .tech import current, pya
 
 
@@ -184,7 +184,7 @@ def check(run, project, expected):
         except Exception as exc:
             raise ValueError(f"Invalid LVS database: {exc}") from exc
         spice = work / "reference.spice"
-        spice.write_text(project["spice"], encoding="utf-8")
+        spice.write_text(project["spice"], encoding="utf-8", newline="\n")
         extracted, report = work / "layout.extracted", work / "lvs.lvsdb"
         executable = verify.verifier_identity()["executable"]
 
@@ -192,8 +192,8 @@ def check(run, project, expected):
             cmd = [executable, "-b", "-r", str(pdk / deck)]
             for name, value in dict(input=gds, top_cell=cell, **params).items():
                 cmd.extend(("-rd", f"{name}={value}"))
-            return subprocess.run(cmd, cwd=work, env=verify.verifier_env(), timeout=300,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            return system.run(cmd, cwd=work, env=verify.verifier_env(), timeout=300,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
 
         # The clean native XML is deterministic, including category definitions,
         # references, cell variants and empty items. Check the entire document.

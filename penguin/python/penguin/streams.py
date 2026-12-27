@@ -4,10 +4,12 @@ import errno
 from pathlib import Path
 import os
 import re
+import shutil
+import stat
 import tempfile
 from types import SimpleNamespace
 
-from . import explain_layout, rebuild, schematic
+from . import explain_layout, rebuild, schematic, system
 from .tech import PDK_METADATA, current, pya
 from .wording import say
 
@@ -51,20 +53,35 @@ def left_out(ed):
                   and not c.is_proxy() and not c.bbox().empty() and not _GENERATED.search(c.name))
 
 
+def _existing(path):
+    """Only a missing file can be replaced without first saving a copy."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"Not a regular export file: {path}")
+    return True
+
+
 def export(ed, path):
     ed.fresh(allow_repair=ed.free)
     path = Path(path).expanduser().absolute()
     if path.suffix.lower() not in (".gds", ".oas"):
         raise ValueError(say("ファイル名の最後に .gds か .oas を付けてください",
                              "End the file name with .gds or .oas"))
-    if not ed.project and sidecar(path).exists():
+    if not ed.project and _existing(sidecar(path)):
         raise ValueError("Choose a new filename. This layout has an existing schematic binding.")
     if ed.parent:
         raise ValueError("Export the top cell to preserve hierarchy and bindings")
     if path.parent.is_dir() and not os.access(path.parent, os.W_OK):  # Name the folder, not the one made in it.
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path.parent))
-    with tempfile.TemporaryDirectory(prefix=".penguin-export-", dir=path.parent) as folder:
-        staging = Path(folder) / path.name
+    # No automatic cleanup: if rollback itself fails this folder may hold
+    # the only copy of a user's original layout.
+    folder = Path(tempfile.mkdtemp(prefix=".penguin-export-", dir=path.parent))
+    preserve = False
+    try:
+        staging = folder / path.name
         if ed.tech is current():
             ed.top.write(str(staging))
         else:
@@ -96,23 +113,39 @@ def export(ed, path):
                 raise ValueError("Exported bindings changed during readback")
             files.append((sidecar(staging), sidecar(path)))
         ed.fresh(allow_repair=ed.free)
-        backups = []
+        # Check and back up both destinations before changing either one.
+        prepared = [(src, dst, folder / f"previous-{n}" if _existing(dst) else None)
+                    for n, (src, dst) in enumerate(files)]
+        for _, dst, backup in prepared:
+            if backup is not None:
+                system.keep(dst, backup)
         published = []
         try:
-            for n, (src, dst) in enumerate(files):
-                if dst.is_symlink() or (dst.exists() and not dst.is_file()):
-                    raise ValueError(f"Not a regular export file: {dst}")
-                if dst.exists():
-                    backup = Path(folder) / f"previous-{n}"
-                    os.link(dst, backup)
-                    backups.append((backup, dst))
-                src.replace(dst)
-                published.append(dst)
-        except BaseException:
-            for dst in reversed(published):
-                backup = next((src for src, name in backups if name == dst), None)
-                if backup is None:
-                    dst.unlink(missing_ok=True)
-                else:
-                    backup.replace(dst)
+            for src, dst, backup in prepared:
+                system.replace(src, dst)
+                published.append((dst, backup))
+        except BaseException as cause:
+            preserve = True
+            failures = []
+            for target, backup in reversed(published):
+                try:
+                    if backup is None:
+                        system.unlink(target)
+                    else:
+                        system.replace(backup, target)
+                except OSError as exc:
+                    if backup is None:
+                        note = say(f"新しい {target} を削除できません", f"Could not remove the new file {target}")
+                    else:
+                        note = say(f"{target} を元に戻せません。元のファイルの控えは {backup} です",
+                                   f"Could not restore {target}. The original is at {backup}")
+                    failures.append(f"{note} ({exc})")
+            if failures:
+                raise OSError(say(f"{dst} の書き出しに失敗しました。レイアウトと回路図の対応を確認してください",
+                                  f"Export failed for {dst}. Check the layout and its schematic binding")
+                              + " · " + " · ".join(failures)) from cause
+            preserve = False
             raise
+    finally:
+        if not preserve:
+            shutil.rmtree(folder)

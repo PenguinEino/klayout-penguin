@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from . import report_check, schematic, signoff, verify
+from . import report_check, schematic, signoff, system, verify
 from .tech import current
 
 
@@ -144,6 +144,4 @@ def inspect(run, expected, *, sidecar=None, attached=None):
 
 
 def file_versions(report):
-    return tuple((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-                 for group in ("input_sha256", "report_sha256") for f in report[group]
-                 for st in [os.stat(f)])
+    return tuple(system.file_version(f) for group in ("input_sha256", "report_sha256") for f in report[group])

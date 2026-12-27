@@ -952,7 +952,7 @@ class Panel:
     def poll_verification(self, ed, job):
         if isinstance(job, verify.Job) and not job.result and not job.ready():
             return
-        project = json.loads(job.manifest.read_text())["project"] if job.reads_schematic else ed.project
+        project = json.loads(job.manifest.read_text(encoding="utf-8"))["project"] if job.reads_schematic else ed.project
 
         def validate(report=None):
             if self.jobs.get(ed) is not job:
