@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Windows DLL collection with import lists in place of PE binaries."""
+"""Windows packaging with import lists in place of PE binaries."""
 from pathlib import Path
 import sys
 import tempfile
@@ -28,6 +28,20 @@ class WindowsPackage(unittest.TestCase):
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text(imports)
         self.package.put(source, Path(name))
+
+    def test_python_build_paths(self):
+        python = self.package.msys / "ucrt64/lib/python3.14"
+        python.mkdir(parents=True)
+        snapshot = "_sysconfig_vars__win32_.json"
+        data = "_sysconfigdata__win32_.py"
+        (python / data).write_text("build_time_vars = {}")
+        for name in (snapshot, "other.json"):
+            (python / name).write_text(Path.home().as_posix(), encoding="utf-8")
+        target = Path("klayout-penguin/python/lib", python.name)
+        self.package.tree(python, target, pack.PYTHON_WITHOUT)
+        self.assertFalse((self.package.top / target / snapshot).exists())
+        self.assertTrue((self.package.top / target / data).is_file())
+        self.assertEqual(pack.private(self.package), [str(target / "other.json")])
 
     def test_loaded_db_plugins(self):
         self.put("db_plugins/pcb.dll", "runtime.dll")
